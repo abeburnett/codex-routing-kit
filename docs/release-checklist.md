@@ -12,9 +12,9 @@
 - [x] OpenRouter live synthetic transport canary passes through isolated 2.11.1.
 - [x] Cursor live synthetic canary passes through the bounded wrapper.
 - [x] Both skills pass the official validator and fresh-context forward tests.
-- [ ] Public-content, source-link, placeholder, and secret-history scans pass.
+- [x] Public-content, source-link, placeholder, and secret-history scans pass.
 - [x] Independent native two-axis and Claude-family cross-review findings reconciled.
-- [ ] Fresh public history uses intended maintainer identity and contains no staging
+- [x] Fresh public history uses intended maintainer identity and contains no staging
       commit metadata.
 - [ ] GitHub repository is public with issues, private vulnerability reporting, and
       contribution settings confirmed.

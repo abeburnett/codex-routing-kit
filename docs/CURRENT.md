@@ -5,7 +5,8 @@ Verified base: local v0.1 release candidate, 2026-08-09
 ## Phase
 
 Implementation, offline certification, three live route canaries, fresh-context skill
-tests, and independent review complete; fresh-history publication and release remain.
+tests, independent review, and sanitized public history are complete. GitHub
+publication and release remain.
 
 ## Settled decisions
 
@@ -20,7 +21,8 @@ tests, and independent review complete; fresh-history publication and release re
 
 ## Open work
 
-- Create sanitized fresh Git history, publish, tag, and release `v0.1.0`.
+- Reauthenticate GitHub CLI for `abeburnett`.
+- Create the public repository, push `main`, tag, and release `v0.1.0`.
 
 ## Prohibited publication material
 
