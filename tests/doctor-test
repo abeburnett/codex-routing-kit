@@ -1,0 +1,184 @@
+#!/usr/bin/env bash
+# Offline synthetic tests for scripts/doctor.
+# Builds a temporary HOME/bin/CODEX_HOME fixture and cleans it up on exit.
+set -u
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+DOCTOR="$ROOT/scripts/doctor"
+
+FAILED=0
+
+note() { echo "doctor-test: $1"; }
+fail() { echo "FAIL: $1" >&2; FAILED=1; }
+pass() { echo "ok: $1"; }
+
+# Temporary fixture, cleaned up on exit.
+FIX="$(mktemp -d "${TMPDIR:-/tmp}/doctor-test.XXXXXX")"
+trap 'rm -rf "$FIX"' EXIT
+BIN="$FIX/bin"
+CODE_HOME="$FIX/codex-home"
+mkdir -p "$BIN" "$CODE_HOME"
+
+# make_fake NAME [EXIT_STATUS] [STDOUT]
+make_fake() {
+  local name="$1" status="${2:-0}" out="${3:-}"
+  {
+    echo "#!/usr/bin/env bash"
+    if [ -n "$out" ]; then
+      echo "echo '$out'"
+    fi
+    echo "exit $status"
+  } > "$BIN/$name"
+  chmod +x "$BIN/$name"
+}
+
+# All healthy: required + ocx health ok + catalog present + optional present.
+for t in codex ocx rg git cursor-agent xcodebuildmcp; do
+  make_fake "$t" 0
+done
+write_recommended_catalog() {
+  printf '%s\n' \
+    '{"models":["requesty/deepinfra-deepseek-v4-flash-0731","openrouter/deepseek-deepseek-v4-flash-0731"]}' \
+    > "$CODE_HOME/opencodex-catalog.json"
+}
+write_recommended_catalog
+
+run_doctor() {
+  HOME="$FIX" PATH="$BIN:/usr/bin:/bin" CODEX_HOME="" \
+    "$DOCTOR" --codex-home "$CODE_HOME" "$@"
+}
+
+JSON_FILE="$FIX/result.json"
+
+write_json_result() {
+  printf '%s\n' "$1" > "$JSON_FILE"
+}
+
+validate_json_file() {
+  if command -v python3 >/dev/null 2>&1; then
+    python3 - "$JSON_FILE" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], encoding="utf-8") as handle:
+    json.load(handle)
+PY
+  elif command -v node >/dev/null 2>&1; then
+    node -e 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"))' \
+      "$JSON_FILE"
+  else
+    # Exact comparison below still proves this command's fixed-shape JSON is valid.
+    return 0
+  fi
+}
+
+compact_json() {
+  tr -d '[:space:]' < "$JSON_FILE"
+}
+
+# --- Scenario 1: healthy JSON, exit 0, valid JSON with exact booleans ---
+OUT="$(run_doctor --json 2>&1)"
+STATUS=$?
+if [ "$STATUS" -eq 0 ]; then
+  pass "healthy case exits 0"
+else
+  fail "healthy case expected exit 0, got $STATUS"
+fi
+
+write_json_result "$OUT"
+EXPECTED='{"overall_status":"ok","required":{"codex":true,"ocx":true,"rg":true,"git":true},"opencodex":{"healthy":true,"catalog_present":true,"requesty_model_present":true,"openrouter_model_present":true,"recommended_route_present":true},"optional":{"cursor_agent":true,"xcodebuildmcp":true}}'
+if validate_json_file >/dev/null 2>&1 \
+  && [ "$(compact_json)" = "$EXPECTED" ]; then
+  pass "healthy JSON parses and matches exact expected booleans"
+else
+  fail "healthy JSON mismatch or invalid JSON"
+  printf '%s\n' "$OUT" >&2
+fi
+
+# --- Scenario 2: missing catalog exits 1; optional tools remain non-blocking ---
+rm -f "$CODE_HOME/opencodex-catalog.json"
+OUT="$(run_doctor --json 2>&1)"
+STATUS=$?
+write_json_result "$OUT"
+EXPECTED='{"overall_status":"degraded","required":{"codex":true,"ocx":true,"rg":true,"git":true},"opencodex":{"healthy":true,"catalog_present":false,"requesty_model_present":false,"openrouter_model_present":false,"recommended_route_present":false},"optional":{"cursor_agent":true,"xcodebuildmcp":true}}'
+if [ "$STATUS" -eq 1 ] \
+  && validate_json_file >/dev/null 2>&1 \
+  && [ "$(compact_json)" = "$EXPECTED" ]; then
+  pass "missing catalog exits 1 with catalog_present=false"
+else
+  fail "missing catalog scenario unexpected (status=$STATUS)"
+  printf '%s\n' "$OUT" >&2
+fi
+
+# Optional tools removed: required + catalog all healthy => still exit 0.
+printf '%s\n' '{"models":[]}' > "$CODE_HOME/opencodex-catalog.json"
+OUT="$(run_doctor --json 2>&1)"
+STATUS=$?
+write_json_result "$OUT"
+EXPECTED='{"overall_status":"degraded","required":{"codex":true,"ocx":true,"rg":true,"git":true},"opencodex":{"healthy":true,"catalog_present":true,"requesty_model_present":false,"openrouter_model_present":false,"recommended_route_present":false},"optional":{"cursor_agent":true,"xcodebuildmcp":true}}'
+if [ "$STATUS" -eq 1 ] \
+  && [ "$(compact_json)" = "$EXPECTED" ]; then
+  pass "catalog without a recommended route exits 1"
+else
+  fail "missing recommended route scenario unexpected (status=$STATUS)"
+  printf '%s\n' "$OUT" >&2
+fi
+
+write_recommended_catalog
+rm -f "$BIN/cursor-agent" "$BIN/xcodebuildmcp"
+OUT="$(run_doctor --json 2>&1)"
+STATUS=$?
+write_json_result "$OUT"
+EXPECTED='{"overall_status":"ok","required":{"codex":true,"ocx":true,"rg":true,"git":true},"opencodex":{"healthy":true,"catalog_present":true,"requesty_model_present":true,"openrouter_model_present":true,"recommended_route_present":true},"optional":{"cursor_agent":false,"xcodebuildmcp":false}}'
+if [ "$STATUS" -eq 0 ] \
+  && [ "$(compact_json)" = "$EXPECTED" ]; then
+  pass "optional tools absent: non-blocking, exit 0"
+else
+  fail "optional tools absence unexpectedly failed (status=$STATUS)"
+  printf '%s\n' "$OUT" >&2
+fi
+
+# --- Scenario 3: unhealthy ocx exits 1; raw secret-like output never shown ---
+SECRET="super-secret-token-abc123"
+for t in codex rg git cursor-agent xcodebuildmcp; do
+  make_fake "$t" 0
+done
+make_fake ocx 1 "$SECRET"
+OUT="$(run_doctor 2>&1)"
+STATUS=$?
+if [ "$STATUS" -eq 1 ]; then
+  pass "unhealthy ocx exits 1"
+else
+  fail "unhealthy ocx expected exit 1, got $STATUS"
+fi
+if [ -z "$(printf '%s' "$OUT" | grep -F "$SECRET")" ]; then
+  pass "raw secret-like ocx output never appears"
+else
+  fail "secret-like ocx output leaked into output"
+fi
+
+# --- Scenario 4: text mode does not reveal the fixture's absolute path ---
+OUT="$(run_doctor 2>&1)"
+if [ -z "$(printf '%s' "$OUT" | grep -F "$FIX")" ]; then
+  pass "text mode does not reveal fixture absolute path"
+else
+  fail "text mode revealed fixture absolute path"
+  printf '%s\n' "$OUT" >&2
+fi
+
+# --- Scenario 5: unknown flag exits 2 ---
+run_doctor --bogus >/dev/null 2>&1
+STATUS=$?
+if [ "$STATUS" -eq 2 ]; then
+  pass "unknown flag exits 2"
+else
+  fail "unknown flag expected exit 2, got $STATUS"
+fi
+
+if [ "$FAILED" -eq 0 ]; then
+  echo "doctor-test: all checks passed"
+  exit 0
+else
+  echo "doctor-test: failures detected" >&2
+  exit 1
+fi

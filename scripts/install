@@ -1,0 +1,144 @@
+#!/usr/bin/env bash
+# Install the two Codex Routing Kit skills. Preview is the default.
+set -u
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+APPLY=false
+CODEX_HOME_INPUT="${CODEX_HOME:-${HOME:-}/.codex}"
+CODEX_HOME_SEEN=false
+SKILLS='configure-codex-providers route-codex-workers'
+
+usage() {
+  cat <<'EOF'
+Usage: install [--apply] [--codex-home ABSOLUTE_PATH]
+
+Preview installation by default. With --apply, install both toolkit skills under
+<codex-home>/skills. A changed existing skill is moved to a timestamped backup
+under <codex-home>/backups/codex-routing-kit before replacement.
+
+This command never changes provider credentials, Codex configuration, OpenCodex
+state, shell startup files, or the native OpenAI default model.
+EOF
+}
+
+die() {
+  printf 'install: %s\n' "$1" >&2
+  exit "${2:-2}"
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --apply)
+      [[ "$APPLY" == false ]] || die 'duplicate --apply'
+      APPLY=true
+      shift
+      ;;
+    --codex-home)
+      [[ "$CODEX_HOME_SEEN" == false && $# -ge 2 ]] \
+        || die 'duplicate or missing --codex-home'
+      CODEX_HOME_INPUT="$2"
+      CODEX_HOME_SEEN=true
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *) die "unknown argument: $1" ;;
+  esac
+done
+
+[[ -n "$CODEX_HOME_INPUT" && "$CODEX_HOME_INPUT" == /* ]] \
+  || die '--codex-home must be an absolute path'
+[[ "$CODEX_HOME_INPUT" != '/' ]] || die '--codex-home cannot be the filesystem root'
+
+[[ ! -L "$CODEX_HOME_INPUT" ]] || die '--codex-home must not be a symlink'
+
+skill_state() {
+  local name="$1" source destination
+  source="$REPO_ROOT/skills/$name"
+  destination="$CODEX_HOME_INPUT/skills/$name"
+  [[ -d "$source" && ! -L "$source" ]] || die "packaged skill is missing: $name" 1
+  if find -P "$source" -type l -print -quit 2>/dev/null | grep -q .; then
+    die "packaged skill contains a symlink: $name" 1
+  fi
+  if [[ -L "$destination" ]]; then
+    die "destination skill is a symlink: $name" 1
+  elif [[ ! -e "$destination" ]]; then
+    printf '%s\n' install
+  elif [[ ! -d "$destination" ]]; then
+    die "destination skill is not a directory: $name" 1
+  elif diff -qr "$source" "$destination" >/dev/null 2>&1; then
+    printf '%s\n' current
+  else
+    printf '%s\n' update
+  fi
+}
+
+for skill in $SKILLS; do
+  state="$(skill_state "$skill")" || exit $?
+  printf '%s: %s\n' "$skill" "$state"
+done
+
+if [[ "$APPLY" == false ]]; then
+  printf '%s\n' 'Preview only; no files changed. Re-run with --apply to install.'
+  exit 0
+fi
+
+mkdir -p "$CODEX_HOME_INPUT" || die 'could not create Codex home' 1
+[[ ! -L "$CODEX_HOME_INPUT" ]] \
+  || die '--codex-home became symlinked during installation' 1
+mkdir -p "$CODEX_HOME_INPUT/skills" "$CODEX_HOME_INPUT/backups/codex-routing-kit" \
+  || die 'could not create installation directories' 1
+[[ ! -L "$CODEX_HOME_INPUT/skills" && ! -L "$CODEX_HOME_INPUT/backups" ]] \
+  || die 'installation directories must not be symlinks' 1
+
+STAGE_ROOT="$(mktemp -d "$CODEX_HOME_INPUT/.codex-routing-kit-install.XXXXXX")" \
+  || die 'could not create installation staging directory' 1
+cleanup() {
+  if [[ -n "${STAGE_ROOT:-}" && -d "$STAGE_ROOT" ]]; then
+    chmod -R u+rwX "$STAGE_ROOT" 2>/dev/null || true
+    rm -rf "$STAGE_ROOT"
+  fi
+}
+trap cleanup EXIT
+
+for skill in $SKILLS; do
+  cp -R "$REPO_ROOT/skills/$skill" "$STAGE_ROOT/$skill" \
+    || die "could not stage skill: $skill" 1
+done
+
+BACKUP_BATCH="$(date -u '+%Y%m%dT%H%M%SZ')-$$"
+BACKUP_ROOT="$CODEX_HOME_INPUT/backups/codex-routing-kit/$BACKUP_BATCH"
+BACKUP_CREATED=false
+
+for skill in $SKILLS; do
+  source="$REPO_ROOT/skills/$skill"
+  destination="$CODEX_HOME_INPUT/skills/$skill"
+  state="$(skill_state "$skill")" || exit $?
+  if [[ "$state" == current ]]; then
+    continue
+  fi
+  if [[ "$state" == update ]]; then
+    if [[ "$BACKUP_CREATED" == false ]]; then
+      mkdir "$BACKUP_ROOT" || die 'could not create backup batch' 1
+      BACKUP_CREATED=true
+    fi
+    mv "$destination" "$BACKUP_ROOT/$skill" \
+      || die "could not back up existing skill: $skill" 1
+  fi
+  if ! mv "$STAGE_ROOT/$skill" "$destination"; then
+    if [[ -d "$BACKUP_ROOT/$skill" && ! -e "$destination" ]]; then
+      mv "$BACKUP_ROOT/$skill" "$destination" 2>/dev/null || true
+    fi
+    die "could not install skill: $skill" 1
+  fi
+  printf '%s: applied\n' "$skill"
+done
+
+if [[ "$BACKUP_CREATED" == true ]]; then
+  printf 'backup: %s\n' "$BACKUP_ROOT"
+fi
+printf '%s\n' 'Installation complete. Provider credentials and global configuration were unchanged.'

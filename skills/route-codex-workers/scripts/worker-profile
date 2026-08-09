@@ -1,0 +1,1025 @@
+#!/usr/bin/env bash
+set -u
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+SKILL_DIR="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+PROMPT_DIR="$SKILL_DIR/assets/profiles"
+CODEX_BIN="${CODEX_WORKER_CODEX_BIN:-$(command -v codex || true)}"
+OCX_BIN="${CODEX_WORKER_OCX_BIN:-$(command -v ocx || true)}"
+CURSOR_BIN="${CODEX_WORKER_CURSOR_BIN:-$(command -v cursor-agent || true)}"
+if [[ -z "$CURSOR_BIN" && -x "${HOME:-}/.local/bin/cursor-agent" ]]; then
+  CURSOR_BIN="${HOME}/.local/bin/cursor-agent"
+fi
+CODEX_STATE_DIR="${CODEX_HOME:-${HOME:-}/.codex}"
+OCX_BASE_URL_DEFAULT='http://127.0.0.1:10100/v1'
+OCX_CATALOG="${CODEX_WORKER_OCX_CATALOG:-$CODEX_STATE_DIR/opencodex-catalog.json}"
+DEEPSEEK_MODEL_REQUESTY='requesty/deepinfra-deepseek-v4-flash-0731'
+DEEPSEEK_MODEL_OPENROUTER='openrouter/deepseek-deepseek-v4-flash-0731'
+CURSOR_MODEL_DEFAULT='composer-2.5'
+MODEL_CLAIM='recommended'
+MODEL_VERIFIED_ON='2026-08-09'
+MAX_TASK_BYTES=131072
+MAX_PROMPT_BYTES=65536
+MAX_FINAL_BYTES=4194304
+MAX_EVENT_BLOCKS=65536
+
+REPORT_JSON=false
+ACTIVE_PROFILE='unknown'
+PROVIDER_CONTACTED=false
+WORKSPACE_ACCEPTED=false
+OUTPUT_PUBLISHED=false
+TEMP_ROOT=''
+CHILD_PID=''
+CHILD_PGID=''
+DESCENDANT_PROCESSES=false
+INTERRUPTED=false
+
+usage() {
+  sed -n '1,120p' <<'USAGE'
+Usage:
+  worker-profile list [--json]
+  worker-profile describe <profile> [--json]
+  worker-profile run <profile> --task <file>
+      [--workspace <detached-linked-worktree> --base <full-commit-oid>]
+      [--allow-write <repo-relative-path>]...
+      [--allow-command <exact-command>]... [--output <new-file>]
+      [--opencodex-url <literal-loopback-url>] [--json]
+      [--model <exact-model-slug>]
+      [--ack-external-disclosure] [--execute | --dry-run]
+
+Profiles: cheap-readonly, cheap-code, cheap-research, cheap-ui-simulator,
+          cheap-routing
+
+`run` is a no-provider preview unless --execute is present. --dry-run is a
+compatibility alias for the default preview and cannot be combined with --execute.
+The Cursor profile requires an authenticated Cursor CLI, an exact available model,
+--sandbox enabled, and the same detached-worktree/result audit as code workers.
+USAGE
+}
+
+json_escape() {
+  printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'
+}
+
+emit_failure() {
+  local code="$1" class="$2" message="$3" phase="${4:-preflight}"
+  if [[ "$REPORT_JSON" == true ]]; then
+    printf '{"phase":"%s","class":"%s","profile":"%s","provider_contacted":%s,"workspace_accepted":%s,"output_published":%s,"message":"%s"}\n' \
+      "$(json_escape "$phase")" "$(json_escape "$class")" \
+      "$(json_escape "$ACTIVE_PROFILE")" "$PROVIDER_CONTACTED" \
+      "$WORKSPACE_ACCEPTED" "$OUTPUT_PUBLISHED" "$(json_escape "$message")"
+  else
+    printf 'worker-profile: %s\n' "$message" >&2
+  fi
+  exit "$code"
+}
+
+cleanup() {
+  if [[ -n "$TEMP_ROOT" && -d "$TEMP_ROOT" ]]; then
+    chmod -R u+rwX "$TEMP_ROOT" 2>/dev/null || true
+    rm -rf "$TEMP_ROOT"
+  fi
+}
+trap cleanup EXIT
+
+is_profile() {
+  case "$1" in
+    cheap-readonly|cheap-code|cheap-research|cheap-ui-simulator|cheap-routing) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+profile_mutates() {
+  [[ "$1" == cheap-code || "$1" == cheap-ui-simulator ]]
+}
+
+profile_uses_workspace() {
+  [[ "$1" != cheap-routing ]]
+}
+
+profile_permissions() {
+  case "$1" in
+    cheap-code) printf '%s\n' 'cheap-code' ;;
+    *) printf '%s\n' 'cheap-readonly' ;;
+  esac
+}
+
+profile_parent_permissions() {
+  case "$1" in
+    cheap-code) printf '%s\n' ':workspace' ;;
+    *) printf '%s\n' ':read-only' ;;
+  esac
+}
+
+profile_web_search() {
+  case "$1" in
+    cheap-research) printf '%s\n' 'live' ;;
+    *) printf '%s\n' 'disabled' ;;
+  esac
+}
+
+profile_tools() {
+  case "$1" in
+    cheap-readonly) printf '%s\n' 'read/search shell only' ;;
+    cheap-code) printf '%s\n' 'read/search/edit/focused non-simulator checks' ;;
+    cheap-research) printf '%s\n' 'live web search and read-only shell' ;;
+    cheap-ui-simulator) printf '%s\n' 'Cursor read/edit/shell inside its explicit sandbox and frozen ceilings' ;;
+    cheap-routing) printf '%s\n' 'none' ;;
+  esac
+}
+
+describe_profile() {
+  local profile="$1"
+  is_profile "$profile" || emit_failure 2 usage 'unknown profile'
+  printf 'profile=%s\n' "$profile"
+  if [[ "$profile" == cheap-ui-simulator ]]; then
+    printf 'harness=cursor-agent\nmodel=composer-2.5\nmodel_claim=%s\nmodel_verified_on=%s\neffort=standard\n' \
+      "$MODEL_CLAIM" "$MODEL_VERIFIED_ON"
+    printf 'execution=enabled-with-explicit-sandbox\n'
+  else
+    printf 'harness=codex-exec\nmodel=%s\nmodel_claim=%s\nmodel_verified_on=%s\neffort=medium\n' \
+      "$DEEPSEEK_MODEL_REQUESTY" "$MODEL_CLAIM" "$MODEL_VERIFIED_ON"
+    printf 'execution=preview-by-default\n'
+  fi
+  printf 'tools=%s\n' "$(profile_tools "$profile")"
+  printf 'web_search=%s\n' "$(profile_web_search "$profile")"
+}
+
+safe_text_component() {
+  case "$1" in
+    *$'\n'*|*$'\r'*|*$'\t'*|*'|'*) return 1 ;;
+    *) return 0 ;;
+  esac
+}
+
+canonical_dir() {
+  [[ -d "$1" && ! -L "$1" ]] || return 1
+  (cd -P "$1" 2>/dev/null && pwd -P)
+}
+
+canonical_regular_file() {
+  local input="$1" parent leaf physical
+  safe_text_component "$input" || return 1
+  [[ -f "$input" && ! -L "$input" ]] || return 1
+  parent="$(dirname "$input")"
+  leaf="$(basename "$input")"
+  physical="$(canonical_dir "$parent")" || return 1
+  [[ -f "$physical/$leaf" && ! -L "$physical/$leaf" ]] || return 1
+  printf '%s/%s\n' "$physical" "$leaf"
+}
+
+same_or_descendant() {
+  local child="$1" parent="$2"
+  [[ "$child" == "$parent" || "$child" == "$parent"/* ]]
+}
+
+paths_intersect() {
+  same_or_descendant "$1" "$2" || same_or_descendant "$2" "$1"
+}
+
+canonical_if_directory() {
+  [[ -d "$1" ]] || return 1
+  (cd -P "$1" 2>/dev/null && pwd -P)
+}
+
+sensitive_roots() {
+  local root
+  for root in \
+    "$CODEX_STATE_DIR" \
+    "${HOME:-}/.opencodex" \
+    "${HOME:-}/.cursor" \
+    "${HOME:-}/.claude" \
+    "${HOME:-}/.ssh" \
+    "${HOME:-}/.aws" \
+    "${HOME:-}/.config/gcloud" \
+    "${HOME:-}/Library/Keychains"
+  do
+    [[ -n "$root" && -d "$root" ]] || continue
+    canonical_if_directory "$root" || continue
+  done
+}
+
+refuse_sensitive_path() {
+  local candidate="$1" home_physical root
+  [[ "$candidate" != '/' ]] || return 1
+  if [[ -n "${HOME:-}" && -d "$HOME" ]]; then
+    home_physical="$(canonical_if_directory "$HOME")" || return 1
+    [[ "$candidate" != "$home_physical" ]] || return 1
+    same_or_descendant "$home_physical" "$candidate" && return 1
+  fi
+  while IFS= read -r root; do
+    [[ -n "$root" ]] || continue
+    paths_intersect "$candidate" "$root" && return 1
+  done < <(sensitive_roots)
+  return 0
+}
+
+validate_utf8_nul_free() {
+  local path="$1" bytes_without_nul bytes
+  iconv -f UTF-8 -t UTF-8 "$path" >/dev/null 2>&1 || return 1
+  bytes="$(stat -f '%z' "$path" 2>/dev/null)" || return 1
+  bytes_without_nul="$(LC_ALL=C tr -d '\000' < "$path" | wc -c | tr -d ' ')"
+  [[ "$bytes" == "$bytes_without_nul" ]]
+}
+
+validate_input_file() {
+  local label="$1" input="$2" ceiling="$3" resolved links size parent
+  resolved="$(canonical_regular_file "$input")" \
+    || emit_failure 2 input "$label must be a non-symlink regular file"
+  links="$(stat -f '%l' "$resolved" 2>/dev/null)" \
+    || emit_failure 2 input "$label metadata is unavailable"
+  [[ "$links" == 1 ]] || emit_failure 2 input "$label must not be hard-linked"
+  size="$(stat -f '%z' "$resolved" 2>/dev/null)" \
+    || emit_failure 2 input "$label size is unavailable"
+  [[ "$size" -le "$ceiling" ]] || emit_failure 2 input "$label exceeds its byte ceiling"
+  validate_utf8_nul_free "$resolved" \
+    || emit_failure 2 input "$label must be valid UTF-8 without NUL bytes"
+  parent="$(dirname "$resolved")"
+  refuse_sensitive_path "$parent" \
+    || emit_failure 3 policy "$label is inside a sensitive or broad location"
+  printf '%s\n' "$resolved"
+}
+
+git_safe() {
+  command git -c core.fsmonitor=false -c core.hooksPath=/dev/null \
+    -c credential.helper= -C "$WORKSPACE_CANON" "$@"
+}
+
+validate_workspace_contents() {
+  local phase="${1:-preflight}" code=3 class=policy raw rel absolute base links
+  if ! command -v rg >/dev/null 2>&1; then
+    if [[ "$phase" == postflight ]]; then
+      emit_failure 6 boundary \
+        'rg executable is unavailable; private-key content scanning cannot be enforced' \
+        postflight
+    fi
+    emit_failure 4 dependency \
+      'rg executable is unavailable; private-key content scanning cannot be enforced'
+  fi
+  if [[ "$phase" == postflight ]]; then
+    code=6
+    class=boundary
+  fi
+  while IFS= read -r -d '' raw; do
+    rel="${raw#./}"
+    absolute="$WORKSPACE_CANON/$rel"
+    safe_text_component "$rel" \
+      || emit_failure "$code" "$class" 'workspace contains an unsupported filename' "$phase"
+    if [[ -L "$absolute" ]]; then
+      emit_failure "$code" "$class" \
+        'workspace contains a symlink; v0.1 refuses symlinked repositories' "$phase"
+    elif [[ -f "$absolute" ]]; then
+      links="$(stat -f '%l' "$absolute" 2>/dev/null)" \
+        || emit_failure "$code" "$class" 'workspace file metadata is unavailable' "$phase"
+      [[ "$links" == 1 ]] \
+        || emit_failure "$code" "$class" 'workspace contains a hard-linked regular file' "$phase"
+    elif [[ -d "$absolute" ]]; then
+      :
+    else
+      emit_failure "$code" "$class" 'workspace contains a special filesystem object' "$phase"
+    fi
+    base="$(basename "$rel")"
+    case "$base" in
+      .netrc|.git-credentials|.env|.env.*|*.pem|*.key|*.p12|*.pfx|id_rsa|id_ed25519)
+        emit_failure "$code" "$class" "workspace contains credential sentinel: $rel" "$phase"
+        ;;
+    esac
+  done < <(cd "$WORKSPACE_CANON" && find -P . -mindepth 1 -print0)
+
+  if command rg -l --hidden --glob '!.git' --glob '!.git/**' \
+    --glob '!*.example' -- '-----BEGIN ([A-Z ]+ )?PRIVATE KEY-----' \
+    "$WORKSPACE_CANON" >/dev/null 2>&1; then
+    emit_failure "$code" "$class" 'workspace contains a private-key header' "$phase"
+  fi
+}
+
+validate_workspace() {
+  local input="$1" base="$2" top gitdir common resolved status submodules
+  WORKSPACE_CANON="$(canonical_dir "$input")" \
+    || emit_failure 3 policy 'workspace must be a non-symlink directory'
+  refuse_sensitive_path "$WORKSPACE_CANON" \
+    || emit_failure 3 policy 'workspace is broad or intersects sensitive state'
+  top="$(command git -C "$WORKSPACE_CANON" rev-parse --show-toplevel 2>/dev/null)" \
+    || emit_failure 3 policy 'workspace is not a Git worktree'
+  top="$(canonical_dir "$top")" \
+    || emit_failure 3 policy 'workspace top level is unavailable'
+  [[ "$top" == "$WORKSPACE_CANON" ]] \
+    || emit_failure 3 policy 'workspace must be the Git worktree top level'
+
+  gitdir="$(git_safe rev-parse --absolute-git-dir 2>/dev/null)" \
+    || emit_failure 3 policy 'linked-worktree Git directory is unavailable'
+  gitdir="$(canonical_dir "$gitdir")" \
+    || emit_failure 3 policy 'linked-worktree Git directory is invalid'
+  common="$(git_safe rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
+    || emit_failure 3 policy 'Git common directory is unavailable'
+  common="$(canonical_dir "$common")" \
+    || emit_failure 3 policy 'Git common directory is invalid'
+  case "$gitdir" in
+    "$common"/worktrees/*) ;;
+    *) emit_failure 3 policy 'workspace must be a linked worktree, not the primary worktree' ;;
+  esac
+  if git_safe symbolic-ref -q HEAD >/dev/null 2>&1; then
+    emit_failure 3 policy 'workspace HEAD must be detached'
+  fi
+  resolved="$(git_safe rev-parse --verify "${base}^{commit}" 2>/dev/null)" \
+    || emit_failure 2 input 'base must resolve to a commit'
+  [[ "$base" == "$resolved" ]] \
+    || emit_failure 2 input 'base must be the full commit object ID'
+  [[ "$(git_safe rev-parse HEAD 2>/dev/null)" == "$resolved" ]] \
+    || emit_failure 3 policy 'workspace HEAD does not match the fixed base'
+  status="$(git_safe status --porcelain=v1 --untracked-files=all --ignored=matching 2>/dev/null)" \
+    || emit_failure 3 policy 'workspace cleanliness cannot be verified'
+  [[ -z "$status" ]] \
+    || emit_failure 3 policy 'workspace must have no staged, unstaged, untracked, or ignored delta'
+  submodules="$(git_safe ls-files --stage 2>/dev/null | awk '$1 == "160000" { print; exit }')"
+  [[ -z "$submodules" ]] || emit_failure 3 policy 'submodules are unsupported in v0.1'
+  validate_workspace_contents
+  WORKSPACE_ACCEPTED=true
+  WORKSPACE_GITDIR="$gitdir"
+  WORKSPACE_COMMON="$common"
+  RESOLVED_BASE="$resolved"
+}
+
+validate_allow_write() {
+  local value="$1" trimmed segment probe
+  safe_text_component "$value" || emit_failure 2 input 'allow-write contains an unsupported character'
+  [[ -n "$value" && "$value" != /* && "$value" != *'\\'* ]] \
+    || emit_failure 2 input 'allow-write must be a normalized repository-relative path'
+  case "$value" in
+    *'*'*|*'?'*|*'['*) emit_failure 2 input 'allow-write does not accept globs' ;;
+  esac
+  trimmed="${value%/}"
+  [[ -n "$trimmed" ]] || emit_failure 2 input 'allow-write cannot name the repository root'
+  IFS='/' read -r -a segments <<< "$trimmed"
+  probe=''
+  for segment in "${segments[@]}"; do
+    [[ -n "$segment" && "$segment" != '.' && "$segment" != '..' ]] \
+      || emit_failure 2 input 'allow-write path is not normalized'
+    probe="${probe:+$probe/}$segment"
+    [[ ! -L "$WORKSPACE_CANON/$probe" ]] \
+      || emit_failure 3 policy 'allow-write traverses a symlink'
+  done
+  [[ "$trimmed" != '.git' && "$trimmed" != .git/* ]] \
+    || emit_failure 3 policy 'allow-write cannot authorize Git administration state'
+}
+
+validate_allow_command() {
+  local value="$1"
+  safe_text_component "$value" \
+    || emit_failure 2 input 'allow-command contains an unsupported character'
+  [[ -n "$value" ]] || emit_failure 2 input 'allow-command cannot be empty'
+  case "$value" in
+    *';'*|*'&'*|*'<'*|*'>'*|*'`'*|*'$('*|*'${'*|*'*'*|*'?'*|*'['*|*']'*|*'{'*|*'}'*)
+      emit_failure 2 input 'allow-command accepts one literal command without shell expansion or control operators'
+      ;;
+  esac
+  case "$value" in
+    [A-Za-z_]*=*)
+      emit_failure 2 input 'allow-command does not accept environment assignments'
+      ;;
+  esac
+}
+
+validate_loopback_url() {
+  local url="$1" rest port suffix
+  case "$url" in
+    *'@'*|*'#'*|*'?'*) return 1 ;;
+  esac
+  case "$url" in
+    http://127.0.0.1:*) ;;
+    *) return 1 ;;
+  esac
+  rest="${url#http://127.0.0.1:}"
+  port="${rest%%/*}"
+  suffix="${rest#"$port"}"
+  [[ -n "$port" && "$port" != *[!0-9]* ]] || return 1
+  [[ "$port" -ge 1 && "$port" -le 65535 ]] 2>/dev/null || return 1
+  [[ "$suffix" == '/v1' || "$suffix" == '/v1/' ]]
+}
+
+validate_output() {
+  local input="$1" parent leaf
+  safe_text_component "$input" || emit_failure 2 input 'output path contains an unsupported character'
+  parent="$(canonical_dir "$(dirname "$input")")" \
+    || emit_failure 2 input 'output parent must be an existing non-symlink directory'
+  leaf="$(basename "$input")"
+  [[ -n "$leaf" && "$leaf" != '.' && "$leaf" != '..' ]] \
+    || emit_failure 2 input 'output leaf is invalid'
+  OUTPUT_CANON="$parent/$leaf"
+  [[ ! -e "$OUTPUT_CANON" && ! -L "$OUTPUT_CANON" ]] \
+    || emit_failure 2 input 'output must name a new non-symlink file'
+  refuse_sensitive_path "$parent" \
+    || emit_failure 3 policy 'output parent intersects sensitive state'
+  if [[ -n "${WORKSPACE_CANON:-}" ]] && same_or_descendant "$OUTPUT_CANON" "$WORKSPACE_CANON"; then
+    emit_failure 3 policy 'output must be outside the worker workspace'
+  fi
+}
+
+file_identity() {
+  stat -f '%d:%i:%z:%m:%l' "$1" 2>/dev/null
+}
+
+manifest_workspace() {
+  local output="$1" unsorted raw rel absolute type mode links hash target
+  unsorted="${output}.unsorted"
+  : > "$unsorted" || return 1
+  while IFS= read -r -d '' raw; do
+    rel="${raw#./}"
+    absolute="$WORKSPACE_CANON/$rel"
+    safe_text_component "$rel" || return 1
+    mode="$(stat -f '%Lp' "$absolute" 2>/dev/null)" || return 1
+    links="$(stat -f '%l' "$absolute" 2>/dev/null)" || return 1
+    if [[ -L "$absolute" ]]; then
+      type='link'
+      target="$(readlink "$absolute" 2>/dev/null)" || return 1
+      hash="$(printf '%s' "$target" | shasum -a 256 | awk '{print $1}')"
+    elif [[ -f "$absolute" ]]; then
+      type='file'
+      hash="$(shasum -a 256 "$absolute" 2>/dev/null | awk '{print $1}')" || return 1
+    elif [[ -d "$absolute" ]]; then
+      type='dir'
+      hash='-'
+    else
+      type='special'
+      hash='-'
+    fi
+    printf '%s\t%s\t%s\t%s\t%s\n' "$type" "$mode" "$links" "$hash" "$rel" \
+      >> "$unsorted" || return 1
+  done < <(cd "$WORKSPACE_CANON" && find -P . -mindepth 1 -print0)
+  LC_ALL=C sort "$unsorted" > "$output" || return 1
+  rm -f "$unsorted"
+}
+
+capture_git_state() {
+  local prefix="$1" index_path sentinel head gitdir common index_hash sentinel_hash
+  head="$(git_safe rev-parse HEAD 2>/dev/null)" || return 1
+  gitdir="$(git_safe rev-parse --absolute-git-dir 2>/dev/null)" || return 1
+  common="$(git_safe rev-parse --path-format=absolute --git-common-dir 2>/dev/null)" \
+    || return 1
+  index_path="$(git_safe rev-parse --git-path index 2>/dev/null)" || return 1
+  if [[ -f "$index_path" ]]; then
+    index_hash="$(shasum -a 256 "$index_path" | awk '{print $1}')" || return 1
+  else
+    index_hash='absent'
+  fi
+  sentinel="$WORKSPACE_CANON/.git"
+  [[ -f "$sentinel" && ! -L "$sentinel" ]] || return 1
+  sentinel_hash="$(shasum -a 256 "$sentinel" | awk '{print $1}')" || return 1
+  case "$prefix" in
+    PRE)
+      PRE_HEAD="$head"
+      PRE_GITDIR="$gitdir"
+      PRE_COMMON="$common"
+      PRE_INDEX="$index_hash"
+      PRE_SENTINEL="$sentinel_hash"
+      ;;
+    POST)
+      POST_HEAD="$head"
+      POST_GITDIR="$gitdir"
+      POST_COMMON="$common"
+      POST_INDEX="$index_hash"
+      POST_SENTINEL="$sentinel_hash"
+      ;;
+    *) return 1 ;;
+  esac
+}
+
+build_changed_paths() {
+  local before="$1" after="$2" output="$3"
+  {
+    comm -23 "$before" "$after"
+    comm -13 "$before" "$after"
+  } | cut -f 5- | LC_ALL=C sort -u > "$output"
+}
+
+path_is_allowed() {
+  local changed="$1" allowed trimmed
+  for allowed in "${ALLOW_WRITES[@]}"; do
+    if [[ "$allowed" == */ ]]; then
+      trimmed="${allowed%/}"
+      [[ "$changed" == "$trimmed" || "$changed" == "$trimmed"/* ]] && return 0
+    elif [[ "$changed" == "$allowed" ]]; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+audit_post_run() {
+  local changed violation=false post_detached
+  manifest_workspace "$TEMP_ROOT/manifest.after" || return 1
+  capture_git_state POST || return 1
+  [[ "$POST_HEAD" == "$PRE_HEAD" && "$POST_GITDIR" == "$PRE_GITDIR" \
+    && "$POST_COMMON" == "$PRE_COMMON" && "$POST_INDEX" == "$PRE_INDEX" \
+    && "$POST_SENTINEL" == "$PRE_SENTINEL" ]] || return 2
+  if git_safe symbolic-ref -q HEAD >/dev/null 2>&1; then
+    return 2
+  fi
+  build_changed_paths "$TEMP_ROOT/manifest.before" "$TEMP_ROOT/manifest.after" \
+    "$TEMP_ROOT/changed.paths" || return 1
+  while IFS= read -r changed; do
+    [[ -n "$changed" ]] || continue
+    if ! path_is_allowed "$changed"; then
+      printf '%s\n' "$changed" >> "$TEMP_ROOT/violations.paths"
+      violation=true
+    fi
+  done < "$TEMP_ROOT/changed.paths"
+  [[ "$violation" == false ]] || return 2
+  return 0
+}
+
+toml_escape_string() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  printf '%s' "$value"
+}
+
+append_secret_denials() {
+  local permission="$1" root escaped table='{'
+  while IFS= read -r root; do
+    [[ -n "$root" ]] || continue
+    escaped="$(toml_escape_string "$root")"
+    table+="\"${escaped}\"=\"deny\","
+  done < <(sensitive_roots)
+  table="${table%,}}"
+  CODEX_ARGS+=( -c "permissions.${permission}.filesystem=${table}" )
+}
+
+append_skill_denials() {
+  local root skill escaped config='['
+  local -a roots
+  roots=(
+    "$CODEX_STATE_DIR/skills"
+    "$CODEX_STATE_DIR/plugins"
+    "${HOME:-}/.agents/skills"
+  )
+  if [[ -n "${WORKSPACE_CANON:-}" ]]; then
+    roots+=( "$WORKSPACE_CANON/.agents/skills" "$WORKSPACE_CANON/.codex/skills" )
+  fi
+  for root in "${roots[@]}"; do
+    [[ -d "$root" ]] || continue
+    [[ ! -L "$root" ]] || emit_failure 4 dependency 'a skill root is symlinked; safe discovery refused'
+    if find -P "$root" -type l -print -quit 2>/dev/null | grep -q .; then
+      emit_failure 4 dependency 'a skill root contains a symlink; safe discovery refused'
+    fi
+    while IFS= read -r -d '' skill; do
+      safe_text_component "$skill" \
+        || emit_failure 4 dependency 'a skill path contains an unsupported character'
+      escaped="$(toml_escape_string "$skill")"
+      [[ "$config" == '[' ]] || config+=','
+      config+="{path=\"${escaped}\",enabled=false}"
+    done < <(find -P "$root" -type f -name SKILL.md -print0 2>/dev/null)
+  done
+  config+=']'
+  [[ "$config" == '[]' ]] || CODEX_ARGS+=( -c "skills.config=${config}" )
+}
+
+handle_signal() {
+  INTERRUPTED=true
+  if [[ -n "$CHILD_PGID" ]]; then
+    kill -TERM -- "-$CHILD_PGID" 2>/dev/null || true
+  elif [[ -n "$CHILD_PID" ]]; then
+    kill -TERM "$CHILD_PID" 2>/dev/null || true
+  fi
+}
+
+child_group_exists() {
+  [[ -n "$CHILD_PGID" ]] && kill -0 -- "-$CHILD_PGID" 2>/dev/null
+}
+
+quiesce_child_group() {
+  local attempt
+  child_group_exists || return 0
+  DESCENDANT_PROCESSES=true
+  kill -TERM -- "-$CHILD_PGID" 2>/dev/null || true
+  for (( attempt = 0; attempt < 20; attempt += 1 )); do
+    child_group_exists || return 0
+    sleep 0.05
+  done
+  kill -KILL -- "-$CHILD_PGID" 2>/dev/null || true
+  for (( attempt = 0; attempt < 20; attempt += 1 )); do
+    child_group_exists || return 0
+    sleep 0.05
+  done
+  return 1
+}
+
+publish_output() {
+  [[ -n "$OUTPUT_CANON" ]] || return 0
+  [[ ! -e "$OUTPUT_CANON" && ! -L "$OUTPUT_CANON" ]] || return 1
+  chmod 600 "$TEMP_ROOT/final-message" || return 1
+  ln "$TEMP_ROOT/final-message" "$OUTPUT_CANON" 2>/dev/null || return 1
+  OUTPUT_PUBLISHED=true
+}
+
+run_worker() {
+  local profile="$1" permission parent_permission web_mode child_status audit_status
+  local prompt_path task_identity_before task_identity_after prompt_identity_before
+  local final_size events_size cursor_prompt cursor_prompt_size cursor_model_matches cursor_status
+
+  if [[ "$profile" == cheap-ui-simulator ]]; then
+    [[ -n "$CURSOR_BIN" && -x "$CURSOR_BIN" ]] \
+      || emit_failure 4 dependency 'cursor-agent executable is unavailable'
+    [[ "$CURSOR_MODEL" != *[!A-Za-z0-9._/-]* ]] \
+      || emit_failure 2 input 'cursor model slug contains unsupported characters'
+    PROVIDER_CONTACTED=true
+    if "$CURSOR_BIN" status >/dev/null 2>&1; then
+      cursor_status=0
+    else
+      cursor_status=$?
+    fi
+    if (( cursor_status >= 128 )); then
+      emit_failure 4 dependency \
+        'Cursor CLI status check crashed; verify it from a normal terminal with macOS Keychain access'
+    fi
+    [[ "$cursor_status" -eq 0 ]] \
+      || emit_failure 4 dependency 'Cursor CLI is not authenticated'
+    cursor_model_matches="$("$CURSOR_BIN" --list-models 2>/dev/null | awk -v model="$CURSOR_MODEL" \
+      '$1 == model { count += 1 } END { print count + 0 }')" \
+      || emit_failure 4 dependency 'Cursor model catalog could not be read'
+    [[ "$cursor_model_matches" == 1 ]] \
+      || emit_failure 4 dependency 'requested Cursor model is unavailable or ambiguous'
+  else
+    [[ -n "$CODEX_BIN" && -x "$CODEX_BIN" ]] \
+      || emit_failure 4 dependency 'codex executable is unavailable'
+    [[ -n "$OCX_BIN" && -x "$OCX_BIN" ]] \
+      || emit_failure 4 dependency 'ocx executable is unavailable'
+    [[ -f "$OCX_CATALOG" && ! -L "$OCX_CATALOG" ]] \
+      || emit_failure 4 dependency 'OpenCodex catalog is unavailable'
+    "$OCX_BIN" health --json >/dev/null 2>&1 \
+      || emit_failure 4 dependency 'OpenCodex health check failed'
+  fi
+
+  TEMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/codex-routing-kit.XXXXXX")" \
+    || emit_failure 4 dependency 'private temporary directory could not be created'
+  chmod 700 "$TEMP_ROOT" || emit_failure 4 dependency 'private temporary directory could not be secured'
+
+  prompt_path="$PROMPT_DIR/$profile.txt"
+  prompt_path="$(validate_input_file 'packaged profile prompt' "$prompt_path" "$MAX_PROMPT_BYTES")" \
+    || exit $?
+  task_identity_before="$(file_identity "$TASK_FILE")" \
+    || emit_failure 2 input 'task identity is unavailable'
+  prompt_identity_before="$(file_identity "$prompt_path")" \
+    || emit_failure 4 dependency 'profile prompt identity is unavailable'
+  cp "$TASK_FILE" "$TEMP_ROOT/task" \
+    || emit_failure 4 dependency 'task snapshot failed'
+  cp "$prompt_path" "$TEMP_ROOT/profile" \
+    || emit_failure 4 dependency 'profile prompt snapshot failed'
+  task_identity_after="$(file_identity "$TASK_FILE")" \
+    || emit_failure 2 input 'task identity changed during snapshot'
+  [[ "$task_identity_before" == "$task_identity_after" \
+    && "$prompt_identity_before" == "$(file_identity "$prompt_path")" ]] \
+    || emit_failure 2 input 'an input changed during snapshot'
+
+  {
+    command cat "$TEMP_ROOT/profile"
+    printf '\n\n--- BEGIN FROZEN TASK CONTRACT ---\n'
+    command cat "$TEMP_ROOT/task"
+    printf '\n--- END FROZEN TASK CONTRACT ---\n'
+    if [[ "$profile" == cheap-ui-simulator ]]; then
+      printf '\n--- BEGIN FROZEN COMMAND CEILING ---\n'
+      printf '%s\n' "${ALLOW_COMMANDS[@]}"
+      printf '%s\n' '--- END FROZEN COMMAND CEILING ---'
+    fi
+  } > "$TEMP_ROOT/prompt" || emit_failure 4 dependency 'complete prompt assembly failed'
+
+  if profile_uses_workspace "$profile"; then
+    manifest_workspace "$TEMP_ROOT/manifest.before" \
+      || emit_failure 6 boundary 'pre-run workspace manifest could not be built'
+    capture_git_state PRE \
+      || emit_failure 6 boundary 'pre-run Git state could not be captured'
+    CHILD_WORKSPACE="$WORKSPACE_CANON"
+  else
+    CHILD_WORKSPACE="$TEMP_ROOT/routing-workspace"
+    mkdir "$CHILD_WORKSPACE" || emit_failure 4 dependency 'routing workspace could not be created'
+  fi
+
+  trap handle_signal INT TERM
+  set -m
+  if [[ "$profile" == cheap-ui-simulator ]]; then
+    cursor_prompt_size="$(stat -f '%z' "$TEMP_ROOT/prompt" 2>/dev/null)" \
+      || emit_failure 4 dependency 'Cursor prompt size is unavailable'
+    [[ "$cursor_prompt_size" -le 131072 ]] \
+      || emit_failure 2 input 'combined Cursor prompt exceeds the v0.1 argument ceiling'
+    cursor_prompt="$(command cat "$TEMP_ROOT/prompt")"
+    : > "$TEMP_ROOT/events"
+    (
+      ulimit -f "$MAX_EVENT_BLOCKS" 2>/dev/null || exit 125
+      exec env -i HOME="${HOME:-}" PATH="$PATH" TMPDIR="${TMPDIR:-/tmp}" \
+        LANG="${LANG:-C}" LC_ALL="${LC_ALL:-C}" NO_COLOR=1 \
+        "$CURSOR_BIN" -p --output-format text --model "$CURSOR_MODEL" \
+        --sandbox enabled --force --workspace "$CHILD_WORKSPACE" "$cursor_prompt"
+    ) > "$TEMP_ROOT/final-message" 2> "$TEMP_ROOT/child-error" &
+  else
+    permission="$(profile_permissions "$profile")"
+    parent_permission="$(profile_parent_permissions "$profile")"
+    web_mode="$(profile_web_search "$profile")"
+    CODEX_ARGS=(
+      exec --ephemeral --ignore-user-config --strict-config
+      -C "$CHILD_WORKSPACE"
+      -m "$WORKER_MODEL"
+      -c "openai_base_url=\"$OCX_BASE_URL\""
+      -c "model_catalog_json=\"$OCX_CATALOG\""
+      -c 'model_reasoning_effort="medium"'
+      -c 'approval_policy="never"'
+      -c "default_permissions=\"$permission\""
+      -c "permissions.${permission}.extends=\"$parent_permission\""
+      -c "web_search=\"$web_mode\""
+      -c 'project_doc_max_bytes=0'
+      -c 'features.apps=false'
+      -c 'features.browser_use=false'
+      -c 'features.computer_use=false'
+      -c 'features.goals=false'
+      -c 'features.hooks=false'
+      -c 'features.image_generation=false'
+      -c 'features.in_app_browser=false'
+      -c 'features.memories=false'
+      -c 'features.multi_agent=false'
+      -c 'features.plugins=false'
+      -c 'features.skill_mcp_dependency_install=false'
+      -c 'features.skill_search=false'
+      -c 'feedback.enabled=false'
+      -c 'shell_environment_policy.inherit="core"'
+      -c 'shell_environment_policy.ignore_default_excludes=false'
+      --json --output-last-message "$TEMP_ROOT/final-message"
+    )
+    if [[ "$profile" == cheap-routing ]]; then
+      CODEX_ARGS+=( -c 'features.shell_tool=false' -c 'features.unified_exec=false' \
+        --skip-git-repo-check )
+    fi
+    append_secret_denials "$permission"
+    append_skill_denials
+    CODEX_ARGS+=( - )
+    PROVIDER_CONTACTED=true
+    (
+      ulimit -f "$MAX_EVENT_BLOCKS" 2>/dev/null || exit 125
+      exec env -i HOME="${HOME:-}" CODEX_HOME="$CODEX_STATE_DIR" PATH="$PATH" \
+        TMPDIR="${TMPDIR:-/tmp}" LANG="${LANG:-C}" LC_ALL="${LC_ALL:-C}" \
+        NO_COLOR=1 "$CODEX_BIN" "${CODEX_ARGS[@]}"
+    ) < "$TEMP_ROOT/prompt" > "$TEMP_ROOT/events" 2> "$TEMP_ROOT/child-error" &
+  fi
+  CHILD_PID=$!
+  CHILD_PGID="$CHILD_PID"
+  set +m
+  wait "$CHILD_PID"
+  child_status=$?
+  CHILD_PID=''
+  quiesce_child_group \
+    || emit_failure 6 boundary 'worker process group could not be quiesced before audit' postflight
+  trap - INT TERM
+
+  if profile_uses_workspace "$profile"; then
+    validate_workspace_contents postflight
+    audit_post_run
+    audit_status=$?
+    if [[ "$audit_status" -ne 0 ]]; then
+      if [[ -s "$TEMP_ROOT/violations.paths" && "$REPORT_JSON" == false ]]; then
+        printf 'worker-profile: disallowed changed paths:\n' >&2
+        sed 's/^/  /' "$TEMP_ROOT/violations.paths" >&2
+      fi
+      emit_failure 6 boundary 'post-run workspace boundary was violated or unverifiable' postflight
+    fi
+  else
+    : > "$TEMP_ROOT/changed.paths"
+  fi
+
+  [[ "$INTERRUPTED" == false ]] \
+    || emit_failure 5 worker 'worker was interrupted; workspace audit completed' postflight
+  [[ "$child_status" -eq 0 ]] \
+    || emit_failure 5 worker 'worker or provider execution failed; workspace audit completed' postflight
+  [[ -f "$TEMP_ROOT/final-message" && ! -L "$TEMP_ROOT/final-message" ]] \
+    || emit_failure 5 worker 'worker did not produce a regular final message' postflight
+  final_size="$(stat -f '%z' "$TEMP_ROOT/final-message" 2>/dev/null)" \
+    || emit_failure 5 worker 'final message size is unavailable' postflight
+  events_size="$(stat -f '%z' "$TEMP_ROOT/events" 2>/dev/null)" \
+    || emit_failure 5 worker 'event output size is unavailable' postflight
+  [[ "$final_size" -le "$MAX_FINAL_BYTES" ]] \
+    || emit_failure 5 worker 'final message exceeded its byte ceiling' postflight
+  [[ "$events_size" -le 33554432 ]] \
+    || emit_failure 5 worker 'event output exceeded its byte ceiling' postflight
+
+  if [[ -n "$OUTPUT_CANON" ]]; then
+    publish_output || emit_failure 7 output 'accepted result could not be published safely' postflight
+  fi
+
+  if [[ "$REPORT_JSON" == true ]]; then
+    local changed_json='' changed escaped
+    while IFS= read -r changed; do
+      [[ -n "$changed" ]] || continue
+      escaped="$(json_escape "$changed")"
+      changed_json+="${changed_json:+,}\"$escaped\""
+    done < "$TEMP_ROOT/changed.paths"
+    printf '{"phase":"executed","class":"accepted","profile":"%s","model":"%s","model_claim":"%s","model_verified_on":"%s","base":"%s","changed_paths":[%s],"provider_contacted":true,"workspace_accepted":%s,"descendant_processes_terminated":%s,"output_published":%s}\n' \
+      "$(json_escape "$profile")" "$(json_escape "$WORKER_MODEL")" \
+      "$MODEL_CLAIM" "$MODEL_VERIFIED_ON" \
+      "$(json_escape "${RESOLVED_BASE:-none}")" \
+      "$changed_json" "$WORKSPACE_ACCEPTED" "$DESCENDANT_PROCESSES" \
+      "$OUTPUT_PUBLISHED"
+  else
+    printf 'worker-profile: executed result accepted\n'
+    printf 'profile=%s\nmodel=%s\nmodel_claim=%s\nmodel_verified_on=%s\nbase=%s\ndescendant_processes_terminated=%s\n' \
+      "$profile" "$WORKER_MODEL" "$MODEL_CLAIM" "$MODEL_VERIFIED_ON" \
+      "${RESOLVED_BASE:-none}" "$DESCENDANT_PROCESSES"
+    if [[ -n "$OUTPUT_CANON" ]]; then
+      printf 'output_published=true\n'
+    else
+      printf '%s\n' '--- final message ---'
+      command cat "$TEMP_ROOT/final-message"
+      printf '\n'
+    fi
+  fi
+}
+
+for argument in "$@"; do
+  [[ "$argument" == --json ]] && REPORT_JSON=true
+done
+
+command_name="${1:-}"
+case "$command_name" in
+  list)
+    shift
+    [[ $# -le 1 ]] || emit_failure 2 usage 'list accepts only --json'
+    [[ $# -eq 0 || "$1" == --json ]] || emit_failure 2 usage 'list accepts only --json'
+    if [[ "$REPORT_JSON" == true ]]; then
+      printf '["cheap-readonly","cheap-code","cheap-research","cheap-ui-simulator","cheap-routing"]\n'
+    else
+      printf '%s\n' cheap-readonly cheap-code cheap-research cheap-ui-simulator cheap-routing
+    fi
+    exit 0
+    ;;
+  describe)
+    [[ $# -ge 2 ]] || emit_failure 2 usage 'describe requires a profile'
+    ACTIVE_PROFILE="$2"
+    if [[ "$REPORT_JSON" == true ]]; then
+      [[ $# -eq 3 && "$3" == --json ]] || emit_failure 2 usage 'describe accepts one profile and optional --json'
+      is_profile "$ACTIVE_PROFILE" || emit_failure 2 usage 'unknown profile'
+      if [[ "$ACTIVE_PROFILE" == cheap-ui-simulator ]]; then
+        printf '{"profile":"cheap-ui-simulator","harness":"cursor-agent","model":"composer-2.5","model_claim":"%s","model_verified_on":"%s","execution":"enabled-with-explicit-sandbox"}\n' \
+          "$MODEL_CLAIM" "$MODEL_VERIFIED_ON"
+      else
+        printf '{"profile":"%s","harness":"codex-exec","model":"%s","model_claim":"%s","fallback_model":"%s","fallback_model_claim":"%s","model_verified_on":"%s","effort":"medium","execution":"preview-by-default"}\n' \
+          "$(json_escape "$ACTIVE_PROFILE")" "$DEEPSEEK_MODEL_REQUESTY" \
+          "$MODEL_CLAIM" "$DEEPSEEK_MODEL_OPENROUTER" "$MODEL_CLAIM" \
+          "$MODEL_VERIFIED_ON"
+      fi
+    else
+      [[ $# -eq 2 ]] || emit_failure 2 usage 'describe accepts one profile and optional --json'
+      describe_profile "$ACTIVE_PROFILE"
+    fi
+    exit 0
+    ;;
+  run) ;;
+  -h|--help|help|'') usage; exit 0 ;;
+  *) emit_failure 2 usage 'unknown command' ;;
+esac
+
+[[ $# -ge 2 ]] || emit_failure 2 usage 'run requires a profile'
+ACTIVE_PROFILE="$2"
+is_profile "$ACTIVE_PROFILE" || emit_failure 2 usage 'unknown profile'
+shift 2
+
+TASK_INPUT=''
+WORKSPACE_INPUT=''
+BASE_INPUT=''
+OUTPUT_INPUT=''
+OCX_BASE_URL="$OCX_BASE_URL_DEFAULT"
+EXECUTE=false
+DRY_ALIAS=false
+ACK_DISCLOSURE=false
+TASK_SEEN=false
+WORKSPACE_SEEN=false
+BASE_SEEN=false
+OUTPUT_SEEN=false
+URL_SEEN=false
+CURSOR_MODEL_SEEN=false
+CURSOR_MODEL_ALIAS=false
+ALLOW_WRITES=()
+ALLOW_COMMANDS=()
+SELECTED_MODEL=''
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --task)
+      [[ "$TASK_SEEN" == false && $# -ge 2 ]] || emit_failure 2 usage 'duplicate or missing --task'
+      TASK_INPUT="$2"; TASK_SEEN=true; shift 2 ;;
+    --workspace)
+      [[ "$WORKSPACE_SEEN" == false && $# -ge 2 ]] || emit_failure 2 usage 'duplicate or missing --workspace'
+      WORKSPACE_INPUT="$2"; WORKSPACE_SEEN=true; shift 2 ;;
+    --base)
+      [[ "$BASE_SEEN" == false && $# -ge 2 ]] || emit_failure 2 usage 'duplicate or missing --base'
+      BASE_INPUT="$2"; BASE_SEEN=true; shift 2 ;;
+    --allow-write)
+      [[ $# -ge 2 ]] || emit_failure 2 usage '--allow-write requires a path'
+      ALLOW_WRITES+=( "$2" ); shift 2 ;;
+    --allow-command)
+      [[ $# -ge 2 ]] || emit_failure 2 usage '--allow-command requires a command'
+      ALLOW_COMMANDS+=( "$2" ); shift 2 ;;
+    --output)
+      [[ "$OUTPUT_SEEN" == false && $# -ge 2 ]] || emit_failure 2 usage 'duplicate or missing --output'
+      OUTPUT_INPUT="$2"; OUTPUT_SEEN=true; shift 2 ;;
+    --opencodex-url)
+      [[ "$URL_SEEN" == false && $# -ge 2 ]] || emit_failure 2 usage 'duplicate or missing --opencodex-url'
+      OCX_BASE_URL="$2"; URL_SEEN=true; shift 2 ;;
+    --model)
+      [[ "$CURSOR_MODEL_SEEN" == false && $# -ge 2 ]] || emit_failure 2 usage 'duplicate or missing --model'
+      SELECTED_MODEL="$2"; CURSOR_MODEL_SEEN=true; shift 2 ;;
+    --cursor-model)
+      [[ "$CURSOR_MODEL_SEEN" == false && $# -ge 2 ]] || emit_failure 2 usage 'duplicate or missing --model'
+      SELECTED_MODEL="$2"; CURSOR_MODEL_SEEN=true; CURSOR_MODEL_ALIAS=true; shift 2 ;;
+    --ack-external-disclosure) ACK_DISCLOSURE=true; shift ;;
+    --execute) [[ "$EXECUTE" == false ]] || emit_failure 2 usage 'duplicate --execute'; EXECUTE=true; shift ;;
+    --dry-run) [[ "$DRY_ALIAS" == false ]] || emit_failure 2 usage 'duplicate --dry-run'; DRY_ALIAS=true; shift ;;
+    --json) shift ;;
+    -h|--help) usage; exit 0 ;;
+    *) emit_failure 2 usage 'unknown run argument' ;;
+  esac
+done
+
+[[ "$TASK_SEEN" == true ]] || emit_failure 2 input '--task is required'
+[[ !( "$EXECUTE" == true && "$DRY_ALIAS" == true ) ]] \
+  || emit_failure 2 usage '--execute and --dry-run are mutually exclusive'
+validate_loopback_url "$OCX_BASE_URL" \
+  || emit_failure 3 policy 'OpenCodex URL must be literal IPv4 loopback with /v1'
+if [[ "$ACTIVE_PROFILE" == cheap-ui-simulator ]]; then
+  [[ "$URL_SEEN" == false ]] || emit_failure 2 input 'Cursor profile does not accept --opencodex-url'
+  CURSOR_MODEL="${SELECTED_MODEL:-$CURSOR_MODEL_DEFAULT}"
+  WORKER_MODEL="$CURSOR_MODEL"
+else
+  [[ "$CURSOR_MODEL_ALIAS" == false ]] \
+    || emit_failure 2 input '--cursor-model is valid only for the Cursor profile; use --model'
+  WORKER_MODEL="${SELECTED_MODEL:-$DEEPSEEK_MODEL_REQUESTY}"
+  case "$WORKER_MODEL" in
+    "$DEEPSEEK_MODEL_REQUESTY"|"$DEEPSEEK_MODEL_OPENROUTER") ;;
+    *) emit_failure 2 input 'Codex worker model must be the pinned Requesty route or explicit OpenRouter fallback' ;;
+  esac
+fi
+
+TASK_FILE="$(validate_input_file 'task' "$TASK_INPUT" "$MAX_TASK_BYTES")" \
+  || exit $?
+WORKSPACE_CANON=''
+RESOLVED_BASE='none'
+OUTPUT_CANON=''
+
+if profile_uses_workspace "$ACTIVE_PROFILE"; then
+  [[ "$WORKSPACE_SEEN" == true && "$BASE_SEEN" == true ]] \
+    || emit_failure 2 input 'workspace and full base are required for this profile'
+  validate_workspace "$WORKSPACE_INPUT" "$BASE_INPUT"
+else
+  [[ "$WORKSPACE_SEEN" == false && "$BASE_SEEN" == false ]] \
+    || emit_failure 2 input 'cheap-routing does not accept workspace or base'
+fi
+
+if profile_mutates "$ACTIVE_PROFILE"; then
+  [[ ${#ALLOW_WRITES[@]} -gt 0 ]] \
+    || emit_failure 2 input 'mutating profiles require at least one --allow-write'
+  for allowed in "${ALLOW_WRITES[@]}"; do
+    validate_allow_write "$allowed"
+  done
+else
+  [[ ${#ALLOW_WRITES[@]} -eq 0 ]] \
+    || emit_failure 2 input 'this profile does not accept --allow-write'
+fi
+
+if [[ "$ACTIVE_PROFILE" == cheap-ui-simulator ]]; then
+  if [[ ${#ALLOW_COMMANDS[@]} -gt 0 ]]; then
+    for allowed_command in "${ALLOW_COMMANDS[@]}"; do
+      validate_allow_command "$allowed_command"
+    done
+  fi
+  if [[ "$EXECUTE" == true ]]; then
+    [[ ${#ALLOW_COMMANDS[@]} -gt 0 ]] \
+      || emit_failure 2 input 'Cursor execution requires at least one --allow-command'
+  fi
+else
+  [[ ${#ALLOW_COMMANDS[@]} -eq 0 ]] \
+    || emit_failure 2 input 'only the Cursor profile accepts --allow-command'
+fi
+
+if [[ "$OUTPUT_SEEN" == true ]]; then
+  validate_output "$OUTPUT_INPUT"
+fi
+if [[ "$REPORT_JSON" == true && "$EXECUTE" == true && "$OUTPUT_SEEN" == false ]]; then
+  emit_failure 2 input '--json execution requires --output for the accepted final message'
+fi
+
+if [[ "$EXECUTE" == false ]]; then
+  if [[ "$REPORT_JSON" == true ]]; then
+    printf '{"phase":"preview","class":"validated","profile":"%s","model":"%s","model_claim":"%s","model_verified_on":"%s","base":"%s","provider_contacted":false,"workspace_accepted":%s,"output_published":false}\n' \
+      "$(json_escape "$ACTIVE_PROFILE")" "$(json_escape "$WORKER_MODEL")" \
+      "$MODEL_CLAIM" "$MODEL_VERIFIED_ON" \
+      "$(json_escape "$RESOLVED_BASE")" "$WORKSPACE_ACCEPTED"
+  else
+    printf 'worker-profile: preview validated\n'
+    printf 'profile=%s\nmodel=%s\nmodel_claim=%s\nmodel_verified_on=%s\nbase=%s\nprovider_contacted=false\n' \
+      "$ACTIVE_PROFILE" "$WORKER_MODEL" "$MODEL_CLAIM" "$MODEL_VERIFIED_ON" \
+      "$RESOLVED_BASE"
+    [[ "$ACTIVE_PROFILE" == cheap-ui-simulator ]] && printf 'execution=enabled-with-explicit-sandbox\n'
+  fi
+  exit 0
+fi
+
+[[ "$ACK_DISCLOSURE" == true ]] \
+  || emit_failure 3 policy '--execute requires --ack-external-disclosure'
+run_worker "$ACTIVE_PROFILE"

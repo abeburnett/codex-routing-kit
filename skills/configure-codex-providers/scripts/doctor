@@ -1,0 +1,195 @@
+#!/usr/bin/env bash
+# doctor: read-only diagnostic for the Codex Routing Kit provider skill.
+# Checks required/optional executables, OpenCodex health, and supported catalog routes.
+# Never prints configuration, credentials, catalog content, or diagnostics.
+set -u
+
+JSON_MODE=0
+CODEX_HOME_ARG=""
+REQUESTY_MODEL='requesty/deepinfra-deepseek-v4-flash-0731'
+OPENROUTER_MODEL='openrouter/deepseek-deepseek-v4-flash-0731'
+
+usage() {
+  cat <<'EOF'
+Usage: doctor [--help] [--json] [--codex-home PATH]
+
+Read-only diagnostic for the Codex Routing Kit.
+
+  --help             Show this help and exit 0.
+  --json             Emit a single JSON status object on stdout.
+  --codex-home PATH  Use PATH as the Codex home directory (existence checks only).
+
+Exit status:
+  0  required tools and OpenCodex are healthy, and a recommended route is present
+  1  a required tool, health check, catalog, or recommended route failed diagnosis
+  2  CLI usage error
+EOF
+}
+
+die_usage() {
+  echo "doctor: $1" >&2
+  echo "Try 'doctor --help' for usage." >&2
+  exit 2
+}
+
+# Parse arguments without Bash features newer than macOS Bash 3.2.
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --help)
+      usage
+      exit 0
+      ;;
+    --json)
+      JSON_MODE=1
+      shift
+      ;;
+    --codex-home)
+      [ "$#" -ge 2 ] || die_usage "--codex-home requires a value"
+      CODEX_HOME_ARG="$2"
+      [ -n "$CODEX_HOME_ARG" ] || die_usage "--codex-home requires a value"
+      shift 2
+      ;;
+    --codex-home=*)
+      CODEX_HOME_ARG="${1#--codex-home=}"
+      [ -n "$CODEX_HOME_ARG" ] || die_usage "--codex-home requires a value"
+      shift
+      ;;
+    *)
+      die_usage "unknown or unexpected argument: $1"
+      ;;
+  esac
+done
+
+# Resolve the Codex home directory without ever printing it.
+# Default to CODEX_HOME when set, otherwise $HOME/.codex.
+HOME_DIR="${HOME:-}"
+if [ -n "$CODEX_HOME_ARG" ]; then
+  CODEX_HOME_PATH="$CODEX_HOME_ARG"
+elif [ -n "${CODEX_HOME:-}" ]; then
+  CODEX_HOME_PATH="$CODEX_HOME"
+else
+  CODEX_HOME_PATH="$HOME_DIR/.codex"
+fi
+
+have() {
+  command -v "$1" >/dev/null 2>&1
+}
+
+# Required executables.
+REQ_CODEX=0
+REQ_OCX=0
+REQ_RG=0
+REQ_GIT=0
+have codex && REQ_CODEX=1
+have ocx && REQ_OCX=1
+have rg && REQ_RG=1
+have git && REQ_GIT=1
+
+# OpenCodex health: if ocx exists, run only `ocx health --json`;
+# retain its exit status but never echo or forward its raw output.
+OCX_HEALTHY=0
+if [ "$REQ_OCX" = "1" ]; then
+  ocx health --json >/dev/null 2>&1
+  [ "$?" -eq 0 ] && OCX_HEALTHY=1
+fi
+
+# Catalog presence.
+CATALOG_PRESENT=0
+REQUESTY_MODEL_PRESENT=0
+OPENROUTER_MODEL_PRESENT=0
+RECOMMENDED_ROUTE_PRESENT=0
+CATALOG_PATH="$CODEX_HOME_PATH/opencodex-catalog.json"
+if [ -f "$CATALOG_PATH" ]; then
+  CATALOG_PRESENT=1
+  grep -F -q -- "\"$REQUESTY_MODEL\"" "$CATALOG_PATH" 2>/dev/null \
+    && REQUESTY_MODEL_PRESENT=1
+  grep -F -q -- "\"$OPENROUTER_MODEL\"" "$CATALOG_PATH" 2>/dev/null \
+    && OPENROUTER_MODEL_PRESENT=1
+fi
+[ "$REQUESTY_MODEL_PRESENT" = "1" ] && RECOMMENDED_ROUTE_PRESENT=1
+[ "$OPENROUTER_MODEL_PRESENT" = "1" ] && RECOMMENDED_ROUTE_PRESENT=1
+
+# Optional executables.
+OPT_CURSOR_AGENT=0
+OPT_XCODEBUILDMCP=0
+have cursor-agent && OPT_CURSOR_AGENT=1
+have xcodebuildmcp && OPT_XCODEBUILDMCP=1
+
+# Overall status.
+ALL_OK=1
+[ "$REQ_CODEX" = "1" ] || ALL_OK=0
+[ "$REQ_OCX" = "1" ] || ALL_OK=0
+[ "$REQ_RG" = "1" ] || ALL_OK=0
+[ "$REQ_GIT" = "1" ] || ALL_OK=0
+[ "$OCX_HEALTHY" = "1" ] || ALL_OK=0
+[ "$CATALOG_PRESENT" = "1" ] || ALL_OK=0
+[ "$RECOMMENDED_ROUTE_PRESENT" = "1" ] || ALL_OK=0
+
+if [ "$JSON_MODE" = "1" ]; then
+  if [ "$ALL_OK" = "1" ]; then
+    OVERALL="ok"
+  else
+    OVERALL="degraded"
+  fi
+  [ "$REQ_CODEX" = "1" ] && B_CODEX="true" || B_CODEX="false"
+  [ "$REQ_OCX" = "1" ] && B_OCX="true" || B_OCX="false"
+  [ "$REQ_RG" = "1" ] && B_RG="true" || B_RG="false"
+  [ "$REQ_GIT" = "1" ] && B_GIT="true" || B_GIT="false"
+  [ "$OCX_HEALTHY" = "1" ] && B_HEALTHY="true" || B_HEALTHY="false"
+  [ "$CATALOG_PRESENT" = "1" ] && B_CATALOG="true" || B_CATALOG="false"
+  [ "$REQUESTY_MODEL_PRESENT" = "1" ] && B_REQUESTY="true" || B_REQUESTY="false"
+  [ "$OPENROUTER_MODEL_PRESENT" = "1" ] && B_OPENROUTER="true" || B_OPENROUTER="false"
+  [ "$RECOMMENDED_ROUTE_PRESENT" = "1" ] && B_ROUTE="true" || B_ROUTE="false"
+  [ "$OPT_CURSOR_AGENT" = "1" ] && B_CURSOR="true" || B_CURSOR="false"
+  [ "$OPT_XCODEBUILDMCP" = "1" ] && B_XCODE="true" || B_XCODE="false"
+  echo "{"
+  echo "  \"overall_status\": \"$OVERALL\","
+  echo "  \"required\": {"
+  echo "    \"codex\": $B_CODEX,"
+  echo "    \"ocx\": $B_OCX,"
+  echo "    \"rg\": $B_RG,"
+  echo "    \"git\": $B_GIT"
+  echo "  },"
+  echo "  \"opencodex\": {"
+  echo "    \"healthy\": $B_HEALTHY,"
+  echo "    \"catalog_present\": $B_CATALOG,"
+  echo "    \"requesty_model_present\": $B_REQUESTY,"
+  echo "    \"openrouter_model_present\": $B_OPENROUTER,"
+  echo "    \"recommended_route_present\": $B_ROUTE"
+  echo "  },"
+  echo "  \"optional\": {"
+  echo "    \"cursor_agent\": $B_CURSOR,"
+  echo "    \"xcodebuildmcp\": $B_XCODE"
+  echo "  }"
+  echo "}"
+else
+  echo "Codex Routing Kit doctor"
+  echo ""
+  echo "Required:"
+  [ "$REQ_CODEX" = "1" ] && echo "  codex: present" || echo "  codex: MISSING  (install the Codex CLI)"
+  [ "$REQ_OCX" = "1" ] && echo "  ocx: present" || echo "  ocx: MISSING  (install the OpenCodex CLI)"
+  [ "$REQ_RG" = "1" ] && echo "  rg: present" || echo "  rg: MISSING  (install ripgrep, e.g. 'brew install ripgrep')"
+  [ "$REQ_GIT" = "1" ] && echo "  git: present" || echo "  git: MISSING  (install git, e.g. 'brew install git')"
+  echo ""
+  echo "OpenCodex:"
+  [ "$OCX_HEALTHY" = "1" ] && echo "  health: ok" || echo "  health: FAILED  (review 'ocx health' output)"
+  [ "$CATALOG_PRESENT" = "1" ] && echo "  catalog: present" || echo "  catalog: MISSING  (regenerate <codex-home>/opencodex-catalog.json)"
+  [ "$REQUESTY_MODEL_PRESENT" = "1" ] \
+    && echo "  recommended Requesty model: present" \
+    || echo "  recommended Requesty model: not found"
+  [ "$OPENROUTER_MODEL_PRESENT" = "1" ] \
+    && echo "  recommended OpenRouter model: present" \
+    || echo "  recommended OpenRouter model: not found"
+  echo ""
+  echo "Optional:"
+  [ "$OPT_CURSOR_AGENT" = "1" ] && echo "  cursor-agent: present" || echo "  cursor-agent: not found (optional)"
+  [ "$OPT_XCODEBUILDMCP" = "1" ] && echo "  xcodebuildmcp: present" || echo "  xcodebuildmcp: not found (optional)"
+  echo ""
+  if [ "$ALL_OK" = "1" ]; then
+    echo "Result: all required checks pass."
+  else
+    echo "Result: one or more required checks failed."
+  fi
+fi
+
+[ "$ALL_OK" = "1" ] && exit 0 || exit 1

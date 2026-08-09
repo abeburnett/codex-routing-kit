@@ -1,0 +1,4 @@
+interface:
+  display_name: "Route Codex Workers"
+  short_description: "Dispatch bounded work to verified model routes"
+  default_prompt: "Use $route-codex-workers to select and launch the least-authority worker profile for this frozen task."

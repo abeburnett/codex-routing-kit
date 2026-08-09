@@ -1,0 +1,4 @@
+interface:
+  display_name: "Configure Codex Providers"
+  short_description: "Set up and diagnose Codex provider routes"
+  default_prompt: "Use $configure-codex-providers to safely configure or troubleshoot optional external providers without replacing native Codex defaults."

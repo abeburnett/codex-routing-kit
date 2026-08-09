@@ -1,0 +1,54 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+INSTALLER="$SCRIPT_DIR/../scripts/install"
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/routing-kit-install-test.XXXXXX")"
+CODEX_HOME_FIXTURE="$TEST_ROOT/codex-home"
+passed=0
+
+cleanup() {
+  chmod -R u+rwX "$TEST_ROOT" 2>/dev/null || true
+  rm -rf "$TEST_ROOT"
+}
+trap cleanup EXIT
+
+ok() {
+  passed=$((passed + 1))
+  printf 'ok %d - %s\n' "$passed" "$1"
+}
+
+output="$($INSTALLER --codex-home "$CODEX_HOME_FIXTURE")"
+[[ "$output" == *'Preview only; no files changed.'* ]] || exit 1
+[[ ! -e "$CODEX_HOME_FIXTURE" ]] || exit 1
+ok 'preview reports actions without creating Codex home'
+
+$INSTALLER --apply --codex-home "$CODEX_HOME_FIXTURE" >/dev/null
+[[ -x "$CODEX_HOME_FIXTURE/skills/configure-codex-providers/scripts/doctor" ]]
+[[ -x "$CODEX_HOME_FIXTURE/skills/route-codex-workers/scripts/worker-profile" ]]
+ok 'apply installs both self-contained executable skills'
+
+before_backups="$(find "$CODEX_HOME_FIXTURE/backups/codex-routing-kit" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
+$INSTALLER --apply --codex-home "$CODEX_HOME_FIXTURE" >/dev/null
+after_backups="$(find "$CODEX_HOME_FIXTURE/backups/codex-routing-kit" -mindepth 1 -maxdepth 1 -type d | wc -l | tr -d ' ')"
+[[ "$before_backups" == "$after_backups" ]]
+ok 'second apply is idempotent and creates no backup'
+
+printf 'local customization\n' >> "$CODEX_HOME_FIXTURE/skills/configure-codex-providers/SKILL.md"
+$INSTALLER --apply --codex-home "$CODEX_HOME_FIXTURE" >/dev/null
+backup_file="$(find "$CODEX_HOME_FIXTURE/backups/codex-routing-kit" -path '*/configure-codex-providers/SKILL.md' -print -quit)"
+[[ -n "$backup_file" ]]
+grep -F 'local customization' "$backup_file" >/dev/null
+! grep -F 'local customization' "$CODEX_HOME_FIXTURE/skills/configure-codex-providers/SKILL.md" >/dev/null
+ok 'changed skill is backed up before replacement'
+
+[[ ! -e "$CODEX_HOME_FIXTURE/config.toml" ]]
+[[ ! -e "$CODEX_HOME_FIXTURE/opencodex-catalog.json" ]]
+ok 'installer does not create provider or Codex configuration'
+
+if $INSTALLER --apply --codex-home relative/path >/dev/null 2>&1; then
+  exit 1
+fi
+ok 'relative Codex home is rejected'
+
+printf '1..%d\n' "$passed"

@@ -1,0 +1,120 @@
+#!/usr/bin/env bash
+# Opt-in live provider canaries using only synthetic prompts and repositories.
+set -euo pipefail
+umask 077
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+LAUNCHER="$SCRIPT_DIR/worker-profile"
+LANE=''
+EXECUTE=false
+CURSOR_MODEL='composer-2.5'
+
+usage() {
+  cat <<'EOF'
+Usage: canary <requesty|openrouter|cursor> [--execute] [--model EXACT_CURSOR_MODEL]
+
+Preview is the default and contacts no provider. --execute sends only a synthetic
+contract/repository after the launcher performs its normal health, disclosure,
+sandbox, fixed-base, and residual-write checks.
+
+The canary never starts, repairs, syncs, or authenticates OpenCodex or Cursor.
+EOF
+}
+
+[[ $# -gt 0 ]] || { usage; exit 2; }
+LANE="$1"
+shift
+case "$LANE" in requesty|openrouter|cursor) ;; *) usage; exit 2 ;; esac
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --execute)
+      [[ "$EXECUTE" == false ]] || { printf '%s\n' 'canary: duplicate --execute' >&2; exit 2; }
+      EXECUTE=true
+      shift
+      ;;
+    --model)
+      [[ "$LANE" == cursor && $# -ge 2 ]] \
+        || { printf '%s\n' 'canary: --model is valid only for cursor and requires a value' >&2; exit 2; }
+      CURSOR_MODEL="$2"
+      shift 2
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *) printf 'canary: unknown argument: %s\n' "$1" >&2; exit 2 ;;
+  esac
+done
+
+CANARY_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/codex-routing-kit-canary.XXXXXX")"
+cleanup() {
+  chmod -R u+rwX "$CANARY_ROOT" 2>/dev/null || true
+  rm -rf "$CANARY_ROOT"
+}
+trap cleanup EXIT
+
+TASK="$CANARY_ROOT/contract.md"
+OUTPUT="$CANARY_ROOT/result.txt"
+
+if [[ "$LANE" == requesty || "$LANE" == openrouter ]]; then
+  MODEL='requesty/deepinfra-deepseek-v4-flash-0731'
+  [[ "$LANE" == openrouter ]] && MODEL='openrouter/deepseek-deepseek-v4-flash-0731'
+  cat > "$TASK" <<'EOF'
+# Objective
+Return the exact synthetic routing canary result.
+
+# Authority
+Use no tools, files, web, credentials, or external actions.
+
+# Report
+Return exactly: ROUTING_CANARY_OK
+EOF
+  args=(run cheap-routing --task "$TASK" --model "$MODEL")
+else
+  REPO="$CANARY_ROOT/repo"
+  WORKTREE="$CANARY_ROOT/worktree"
+  mkdir "$REPO"
+  git -C "$REPO" init -q
+  git -C "$REPO" config user.name 'Codex Routing Kit Canary'
+  git -C "$REPO" config user.email 'canary@example.invalid'
+  printf 'synthetic\n' > "$REPO/fixture.txt"
+  git -C "$REPO" add fixture.txt
+  git -C "$REPO" commit -qm fixture
+  BASE="$(git -C "$REPO" rev-parse HEAD)"
+  git -C "$REPO" worktree add -q --detach "$WORKTREE" "$BASE"
+  cat > "$TASK" <<'EOF'
+# Objective
+Create an empty file named `canary.txt` in the synthetic worktree.
+
+# Authority
+Read only this synthetic repository. Write only `canary.txt`. Execute only the
+frozen command ceiling. Do not access credentials, delegate, commit, publish, sign,
+use a physical device, or perform any external action.
+
+# Report
+Return exactly: CURSOR_CANARY_OK
+EOF
+  args=(run cheap-ui-simulator --workspace "$WORKTREE" --base "$BASE" --task "$TASK"
+    --allow-write canary.txt --allow-command 'touch canary.txt' --model "$CURSOR_MODEL")
+fi
+
+if [[ "$EXECUTE" == true ]]; then
+  args+=(--output "$OUTPUT" --ack-external-disclosure --execute)
+fi
+
+"$LAUNCHER" "${args[@]}"
+
+if [[ "$EXECUTE" == false ]]; then
+  printf '%s\n' 'canary: preview passed; no provider contacted'
+  exit 0
+fi
+
+if [[ "$LANE" == cursor && ! -f "$WORKTREE/canary.txt" ]]; then
+  printf '%s\n' 'canary: Cursor result was accepted but canary.txt is missing' >&2
+  exit 1
+fi
+
+printf 'canary: %s live execution accepted\n' "$LANE"
+printf '%s\n' '--- accepted final message ---'
+cat "$OUTPUT"

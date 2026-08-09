@@ -1,0 +1,561 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd -P)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd -P)"
+LAUNCHER="$REPO_ROOT/skills/route-codex-workers/scripts/worker-profile"
+TEST_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/worker-profile-self-test.XXXXXX")"
+TEST_HOME="$TEST_ROOT/home"
+FAKE_BIN="$TEST_ROOT/bin"
+CONTRACT_DIR="$TEST_ROOT/contracts"
+RESULT_DIR="$TEST_ROOT/results"
+RUNTIME_DIR="$TEST_ROOT/runtime"
+FIXTURE_REPO="$TEST_ROOT/repo"
+WORKTREE="$TEST_ROOT/worktree"
+ATTACHED_WORKTREE="$TEST_ROOT/attached-worktree"
+TASK="$CONTRACT_DIR/task.md"
+CONTACT_LOG="$TEST_HOME/contact.log"
+MODE_FILE="$TEST_HOME/fake-mode"
+CATALOG="$TEST_HOME/.codex/opencodex-catalog.json"
+passed=0
+LAST_OUTPUT=''
+LAST_STATUS=0
+
+cleanup() {
+  chmod -R u+rwX "$TEST_ROOT" 2>/dev/null || true
+  rm -rf "$TEST_ROOT"
+}
+trap cleanup EXIT
+
+fail() {
+  printf 'not ok - %s\n' "$1" >&2
+  if [[ -n "$LAST_OUTPUT" ]]; then
+    printf '%s\n' "$LAST_OUTPUT" >&2
+  fi
+  exit 1
+}
+
+ok() {
+  passed=$((passed + 1))
+  printf 'ok %d - %s\n' "$passed" "$1"
+}
+
+capture() {
+  set +e
+  LAST_OUTPUT="$("$@" 2>&1)"
+  LAST_STATUS=$?
+  set -e
+}
+
+expect_success() {
+  local label="$1"
+  shift
+  capture "$@"
+  [[ "$LAST_STATUS" -eq 0 ]] || fail "$label (exit $LAST_STATUS)"
+  ok "$label"
+}
+
+expect_failure() {
+  local label="$1"
+  shift
+  capture "$@"
+  [[ "$LAST_STATUS" -ne 0 ]] || fail "$label (unexpected success)"
+  ok "$label"
+}
+
+expect_output_contains() {
+  local label="$1" needle="$2"
+  [[ "$LAST_OUTPUT" == *"$needle"* ]] || fail "$label (missing expected text)"
+  ok "$label"
+}
+
+expect_output_excludes() {
+  local label="$1" needle="$2"
+  [[ "$LAST_OUTPUT" != *"$needle"* ]] || fail "$label (found forbidden text)"
+  ok "$label"
+}
+
+set_mode() {
+  printf '%s\n' "$1" > "$MODE_FILE"
+  : > "$CONTACT_LOG"
+  rm -f "$TEST_HOME/cursor-args" "$TEST_HOME/cursor-prompt"
+}
+
+launcher() {
+  env \
+    HOME="$TEST_HOME" \
+    PATH="$FAKE_BIN:$PATH" \
+    TMPDIR="$RUNTIME_DIR" \
+    CODEX_HOME="$TEST_HOME/.codex" \
+    CODEX_WORKER_CODEX_BIN="$FAKE_BIN/codex" \
+    CODEX_WORKER_OCX_BIN="$FAKE_BIN/ocx" \
+    CODEX_WORKER_CURSOR_BIN="$FAKE_BIN/cursor-agent" \
+    CODEX_WORKER_OCX_CATALOG="$CATALOG" \
+    "$LAUNCHER" "$@"
+}
+
+launcher_without_rg() {
+  env \
+    HOME="$TEST_HOME" \
+    PATH="$FAKE_BIN:/usr/bin:/bin:/usr/sbin:/sbin" \
+    TMPDIR="$RUNTIME_DIR" \
+    CODEX_HOME="$TEST_HOME/.codex" \
+    CODEX_WORKER_CODEX_BIN="$FAKE_BIN/codex" \
+    CODEX_WORKER_OCX_BIN="$FAKE_BIN/ocx" \
+    CODEX_WORKER_CURSOR_BIN="$FAKE_BIN/cursor-agent" \
+    CODEX_WORKER_OCX_CATALOG="$CATALOG" \
+    "$LAUNCHER" "$@"
+}
+
+new_case_worktree() {
+  local name="$1" kind="$2" repo worktree
+  repo="$TEST_ROOT/$name-repo"
+  worktree="$TEST_ROOT/$name-worktree"
+  mkdir -p "$repo"
+  git -C "$repo" init -q
+  git -C "$repo" config user.name 'Routing Kit Test'
+  git -C "$repo" config user.email 'routing-kit@example.invalid'
+  printf 'fixture\n' > "$repo/fixture.txt"
+  case "$kind" in
+    symlink)
+      ln -s fixture.txt "$repo/linked.txt"
+      ;;
+    credential)
+      printf 'synthetic=true\n' > "$repo/.env"
+      ;;
+  esac
+  git -C "$repo" add -A
+  git -C "$repo" commit -qm fixture
+  local base
+  base="$(git -C "$repo" rev-parse HEAD)"
+  git -C "$repo" worktree add -q --detach "$worktree" "$base"
+  printf '%s\t%s\n' "$worktree" "$base"
+}
+
+mkdir -p "$TEST_HOME/.codex" "$FAKE_BIN" "$CONTRACT_DIR" "$RESULT_DIR" "$RUNTIME_DIR"
+printf 'synthetic external fixture\n' > "$TEST_HOME/external-link-source"
+printf '{"synthetic":true}\n' > "$CATALOG"
+
+cat > "$FAKE_BIN/ocx" <<'FAKE_OCX'
+#!/usr/bin/env bash
+set -eu
+printf 'ocx\n' >> "$HOME/contact.log"
+mode="$(cat "$HOME/fake-mode" 2>/dev/null || true)"
+if [[ "$mode" == ocx-fail ]]; then
+  printf '%s\n' 'FAKE_SUPER_SECRET ocx failure' >&2
+  exit 1
+fi
+printf '%s\n' '{"ok":true}'
+FAKE_OCX
+
+cat > "$FAKE_BIN/codex" <<'FAKE_CODEX'
+#!/usr/bin/env bash
+set -eu
+printf 'codex\n' >> "$HOME/contact.log"
+mode="$(cat "$HOME/fake-mode" 2>/dev/null || true)"
+workspace=''
+final=''
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    -C)
+      workspace="$2"
+      shift 2
+      ;;
+    --output-last-message)
+      final="$2"
+      shift 2
+      ;;
+    -m|-c)
+      shift 2
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+cat >/dev/null
+case "$mode" in
+  codex-allowed|codex-readonly-mutate)
+    printf 'allowed\n' > "$workspace/allowed.txt"
+    ;;
+  codex-blocked)
+    printf 'blocked\n' > "$workspace/blocked.txt"
+    ;;
+  codex-fail)
+    printf '%s\n' 'FAKE_SUPER_SECRET /private/example/credential' >&2
+    exit 9
+    ;;
+esac
+printf 'FAKE_CODEX_OK\n' > "$final"
+printf '%s\n' '{"type":"synthetic"}'
+FAKE_CODEX
+
+cat > "$FAKE_BIN/cursor-agent" <<'FAKE_CURSOR'
+#!/usr/bin/env bash
+set -eu
+mode="$(cat "$HOME/fake-mode" 2>/dev/null || true)"
+case "${1:-}" in
+  status)
+    printf 'cursor-status\n' >> "$HOME/contact.log"
+    [[ "$mode" != cursor-status-crash ]] || exit 139
+    [[ "$mode" != cursor-auth-fail ]]
+    exit
+    ;;
+  --list-models)
+    printf 'cursor-models\n' >> "$HOME/contact.log"
+    case "$mode" in
+      cursor-unavailable) printf '%s\n' 'another-model Another Model' ;;
+      cursor-duplicate) printf '%s\n' 'composer-2.5 Composer' 'composer-2.5 Composer duplicate' ;;
+      *) printf '%s\n' 'composer-2.5 Composer 2.5' ;;
+    esac
+    exit
+    ;;
+esac
+
+printf 'cursor-execute\n' >> "$HOME/contact.log"
+printf '%s\n' "$@" > "$HOME/cursor-args"
+workspace=''
+prompt=''
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --workspace)
+      workspace="$2"
+      shift 2
+      ;;
+    --output-format|--model|--sandbox)
+      shift 2
+      ;;
+    -p|--force)
+      shift
+      ;;
+    *)
+      prompt="$1"
+      shift
+      ;;
+  esac
+done
+printf '%s' "$prompt" > "$HOME/cursor-prompt"
+case "$mode" in
+  cursor-allowed) printf 'ui\n' > "$workspace/ui.txt" ;;
+  cursor-blocked) printf 'blocked\n' > "$workspace/blocked.txt" ;;
+  cursor-background)
+    ( sleep 1; printf 'late\n' > "$workspace/late.txt" ) >/dev/null 2>&1 &
+    ;;
+  cursor-hardlink)
+    mkdir "$workspace/allowed"
+    ln "$HOME/external-link-source" "$workspace/allowed/link.txt"
+    ;;
+  cursor-credential)
+    mkdir "$workspace/allowed"
+    printf 'synthetic only\n' > "$workspace/allowed/.env"
+    ;;
+  cursor-fail)
+    printf '%s\n' 'FAKE_SUPER_SECRET cursor failure' >&2
+    exit 8
+    ;;
+esac
+printf 'FAKE_CURSOR_OK\n'
+FAKE_CURSOR
+
+chmod +x "$FAKE_BIN/ocx" "$FAKE_BIN/codex" "$FAKE_BIN/cursor-agent"
+
+mkdir -p "$FIXTURE_REPO"
+git -C "$FIXTURE_REPO" init -q
+git -C "$FIXTURE_REPO" config user.name 'Routing Kit Test'
+git -C "$FIXTURE_REPO" config user.email 'routing-kit@example.invalid'
+printf 'fixture\n' > "$FIXTURE_REPO/fixture.txt"
+git -C "$FIXTURE_REPO" add fixture.txt
+git -C "$FIXTURE_REPO" commit -qm fixture
+BASE="$(git -C "$FIXTURE_REPO" rev-parse HEAD)"
+git -C "$FIXTURE_REPO" worktree add -q --detach "$WORKTREE" "$BASE"
+git -C "$FIXTURE_REPO" worktree add -q -b attached-probe "$ATTACHED_WORKTREE" "$BASE"
+printf 'Objective: synthetic launcher validation.\n' > "$TASK"
+
+expect_success 'list emits all profiles' "$LAUNCHER" list --json
+expect_output_contains 'list includes Cursor profile' 'cheap-ui-simulator'
+expect_success 'describe reports enabled Cursor execution' "$LAUNCHER" describe cheap-ui-simulator --json
+expect_output_contains 'Cursor harness is explicit' 'enabled-with-explicit-sandbox'
+expect_output_contains 'Cursor model claim is labeled as recommended' '"model_claim":"recommended"'
+expect_output_contains 'Cursor model claim carries dated evidence' '"model_verified_on":"2026-08-09"'
+
+set_mode success
+expect_success 'code preview validates without provider contact' launcher run cheap-code \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write allowed.txt --json
+expect_output_contains 'preview reports no provider contact' '"provider_contacted":false'
+expect_output_contains 'preview model claim is labeled as recommended' '"model_claim":"recommended"'
+expect_output_contains 'preview model claim carries dated evidence' '"model_verified_on":"2026-08-09"'
+[[ ! -s "$CONTACT_LOG" ]] || fail 'preview contacted a provider'
+ok 'preview never invokes fake provider binaries'
+
+expect_success 'OpenRouter same-model fallback is explicit and preview-only' launcher run cheap-code \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write allowed.txt \
+  --model openrouter/deepseek-deepseek-v4-flash-0731 --json
+expect_output_contains 'OpenRouter fallback appears in preview report' \
+  '"model":"openrouter/deepseek-deepseek-v4-flash-0731"'
+[[ ! -s "$CONTACT_LOG" ]] || fail 'OpenRouter preview contacted a provider'
+ok 'OpenRouter preview does not contact a provider'
+
+expect_failure 'unapproved Codex worker model is rejected' launcher run cheap-code \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write allowed.txt --model unapproved/model
+
+expect_success 'Cursor preview validates while execution remains enabled' launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --model composer-2.5 --json
+[[ ! -s "$CONTACT_LOG" ]] || fail 'Cursor preview contacted a provider'
+ok 'Cursor preview does not invoke Cursor CLI'
+
+expect_failure 'abbreviated base is rejected' launcher run cheap-readonly \
+  --workspace "$WORKTREE" --base "${BASE:0:12}" --task "$TASK"
+
+expect_failure 'primary worktree is rejected' launcher run cheap-readonly \
+  --workspace "$FIXTURE_REPO" --base "$BASE" --task "$TASK"
+
+expect_failure 'attached linked worktree is rejected' launcher run cheap-readonly \
+  --workspace "$ATTACHED_WORKTREE" --base "$BASE" --task "$TASK"
+
+printf 'dirty\n' > "$WORKTREE/dirty.txt"
+expect_failure 'dirty worktree is rejected' launcher run cheap-readonly \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK"
+rm "$WORKTREE/dirty.txt"
+
+ln -s "$WORKTREE" "$TEST_ROOT/worktree-link"
+expect_failure 'symlinked workspace argument is rejected' launcher run cheap-readonly \
+  --workspace "$TEST_ROOT/worktree-link" --base "$BASE" --task "$TASK"
+
+expect_failure 'filesystem root is rejected as a broad workspace' launcher run cheap-readonly \
+  --workspace / --base "$BASE" --task "$TASK"
+
+expect_failure 'missing rg fails closed before private-key content scanning' \
+  launcher_without_rg run cheap-readonly \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK"
+expect_output_contains 'missing rg reports an actionable dependency failure' \
+  'rg executable is unavailable; private-key content scanning cannot be enforced'
+
+IFS=$'\t' read -r symlink_worktree symlink_base < <(new_case_worktree symlink-case symlink)
+expect_failure 'repository containing a symlink is rejected' launcher run cheap-readonly \
+  --workspace "$symlink_worktree" --base "$symlink_base" --task "$TASK"
+
+IFS=$'\t' read -r credential_worktree credential_base < <(new_case_worktree credential-case credential)
+expect_failure 'credential sentinel is rejected without reading its value' launcher run cheap-readonly \
+  --workspace "$credential_worktree" --base "$credential_base" --task "$TASK" --json
+expect_output_excludes 'credential rejection does not reveal synthetic value' 'synthetic=true'
+expect_output_excludes 'credential rejection does not reveal absolute test root' "$TEST_ROOT"
+
+cp "$WORKTREE/fixture.txt" "$TEST_ROOT/hardlink-source"
+rm "$WORKTREE/fixture.txt"
+ln "$TEST_ROOT/hardlink-source" "$WORKTREE/fixture.txt"
+expect_failure 'hard-linked workspace file is rejected' launcher run cheap-readonly \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK"
+rm "$WORKTREE/fixture.txt"
+git -C "$WORKTREE" checkout -- fixture.txt
+
+ln -s "$TASK" "$CONTRACT_DIR/task-link.md"
+expect_failure 'symlinked task is rejected' launcher run cheap-routing \
+  --task "$CONTRACT_DIR/task-link.md"
+
+cp "$TASK" "$CONTRACT_DIR/task-hard-source.md"
+ln "$CONTRACT_DIR/task-hard-source.md" "$CONTRACT_DIR/task-hard.md"
+expect_failure 'hard-linked task is rejected' launcher run cheap-routing \
+  --task "$CONTRACT_DIR/task-hard.md"
+
+printf 'bad\0contract\n' > "$CONTRACT_DIR/task-nul.md"
+expect_failure 'NUL-containing task is rejected' launcher run cheap-routing \
+  --task "$CONTRACT_DIR/task-nul.md"
+
+dd if=/dev/zero of="$CONTRACT_DIR/task-large.md" bs=131073 count=1 >/dev/null 2>&1
+expect_failure 'oversized task is rejected instead of truncated' launcher run cheap-routing \
+  --task "$CONTRACT_DIR/task-large.md"
+
+printf 'existing\n' > "$RESULT_DIR/existing.txt"
+expect_failure 'existing output is rejected' launcher run cheap-readonly \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --output "$RESULT_DIR/existing.txt"
+
+ln -s "$RESULT_DIR/missing-target" "$RESULT_DIR/output-link"
+expect_failure 'dangling output symlink is rejected' launcher run cheap-readonly \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --output "$RESULT_DIR/output-link"
+
+expect_failure 'output inside workspace is rejected' launcher run cheap-readonly \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --output "$WORKTREE/result.txt"
+
+set_mode codex-allowed
+expect_success 'allowed code mutation executes and publishes a result' launcher run cheap-code \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write allowed.txt --output "$RESULT_DIR/code-result.txt" \
+  --ack-external-disclosure --execute
+[[ "$(cat "$RESULT_DIR/code-result.txt")" == FAKE_CODEX_OK ]] \
+  || fail 'accepted code result content is wrong'
+[[ -f "$WORKTREE/allowed.txt" ]] || fail 'allowed code mutation is missing'
+ok 'accepted code execution retains only its declared write'
+rm "$WORKTREE/allowed.txt"
+
+set_mode codex-readonly-mutate
+expect_failure 'read-only worker mutation is caught after execution' launcher run cheap-readonly \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --output "$RESULT_DIR/readonly-result.txt" \
+  --ack-external-disclosure --execute
+[[ ! -e "$RESULT_DIR/readonly-result.txt" ]] || fail 'rejected readonly result was published'
+rm "$WORKTREE/allowed.txt"
+
+set_mode codex-blocked
+expect_failure 'write outside exact allowlist is rejected' launcher run cheap-code \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write allowed.txt --output "$RESULT_DIR/blocked-result.txt" \
+  --ack-external-disclosure --execute
+[[ ! -e "$RESULT_DIR/blocked-result.txt" ]] || fail 'boundary-violating result was published'
+rm "$WORKTREE/blocked.txt"
+
+set_mode cursor-allowed
+expect_failure 'Cursor execution requires disclosure acknowledgement' launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --allow-command 'swift test --filter Smoke' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-no-ack.txt" --execute
+[[ ! -s "$CONTACT_LOG" ]] || fail 'Cursor was contacted before disclosure acknowledgement'
+ok 'missing Cursor disclosure acknowledgement fails before contact'
+
+set_mode cursor-allowed
+expect_failure 'Cursor execution requires a frozen command ceiling' launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --model composer-2.5 \
+  --output "$RESULT_DIR/cursor-no-command.txt" \
+  --ack-external-disclosure --execute
+[[ ! -s "$CONTACT_LOG" ]] || fail 'Cursor was contacted before command-ceiling validation'
+ok 'missing Cursor command ceiling fails before contact'
+
+set_mode cursor-allowed
+expect_failure 'shell control operators are rejected from Cursor command ceiling' launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --allow-command 'swift test; open secret' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-bad-command.txt" \
+  --ack-external-disclosure --execute
+
+set_mode cursor-auth-fail
+expect_failure 'Cursor authentication failure stops dispatch' launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --allow-command 'swift test --filter Smoke' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-auth.txt" \
+  --ack-external-disclosure --execute
+[[ "$(grep -c '^cursor-status$' "$CONTACT_LOG")" -eq 1 ]] \
+  || fail 'Cursor auth preflight was not called exactly once'
+ok 'Cursor auth failure stops before catalog lookup and execution'
+
+set_mode cursor-status-crash
+expect_failure 'Cursor status crash is distinguished from missing authentication' \
+  launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --allow-command 'swift test --filter Smoke' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-status-crash.txt" \
+  --ack-external-disclosure --execute
+expect_output_contains 'Cursor status crash gives an actionable host-context message' \
+  'Cursor CLI status check crashed; verify it from a normal terminal with macOS Keychain access'
+expect_output_excludes 'Cursor status crash is not mislabeled as missing authentication' \
+  'Cursor CLI is not authenticated'
+[[ "$(grep -c '^cursor-status$' "$CONTACT_LOG")" -eq 1 ]] \
+  || fail 'Cursor crashing status preflight was not called exactly once'
+ok 'Cursor status crash stops before catalog lookup and execution'
+
+set_mode cursor-unavailable
+expect_failure 'unavailable exact Cursor model is rejected' launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --allow-command 'swift test --filter Smoke' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-unavailable.txt" \
+  --ack-external-disclosure --execute
+[[ "$(grep -c '^cursor-execute$' "$CONTACT_LOG" || true)" -eq 0 ]] \
+  || fail 'Cursor executed with an unavailable model'
+ok 'unavailable model stops before Cursor execution'
+
+set_mode cursor-duplicate
+expect_failure 'ambiguous duplicate Cursor model row is rejected' launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --allow-command 'swift test --filter Smoke' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-duplicate.txt" \
+  --ack-external-disclosure --execute
+
+set_mode cursor-allowed
+expect_success 'authenticated exact-model Cursor run is accepted' launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --allow-command 'swift test --filter Smoke' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-result.txt" \
+  --ack-external-disclosure --execute
+[[ "$(cat "$RESULT_DIR/cursor-result.txt")" == FAKE_CURSOR_OK ]] \
+  || fail 'accepted Cursor result content is wrong'
+grep -Fx -- '--sandbox' "$TEST_HOME/cursor-args" >/dev/null \
+  || fail 'Cursor invocation omitted --sandbox'
+grep -Fx -- 'enabled' "$TEST_HOME/cursor-args" >/dev/null \
+  || fail 'Cursor invocation omitted enabled sandbox value'
+grep -Fx -- '--force' "$TEST_HOME/cursor-args" >/dev/null \
+  || fail 'Cursor invocation omitted bounded --force'
+grep -Fx -- 'composer-2.5' "$TEST_HOME/cursor-args" >/dev/null \
+  || fail 'Cursor invocation omitted exact model'
+grep -F -- 'swift test --filter Smoke' "$TEST_HOME/cursor-prompt" >/dev/null \
+  || fail 'Cursor prompt omitted frozen command ceiling'
+ok 'Cursor invocation includes exact model, sandbox, force, and command ceiling'
+rm "$WORKTREE/ui.txt"
+
+set_mode cursor-blocked
+expect_failure 'Cursor write outside allowlist is rejected after execution' launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --allow-command 'swift test --filter Smoke' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-blocked.txt" \
+  --ack-external-disclosure --execute
+[[ ! -e "$RESULT_DIR/cursor-blocked.txt" ]] || fail 'rejected Cursor result was published'
+rm "$WORKTREE/blocked.txt"
+
+set_mode cursor-background
+expect_success 'surviving Cursor descendant is terminated before post-run acceptance' \
+  launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write ui.txt --allow-command 'swift test --filter Smoke' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-background.txt" \
+  --ack-external-disclosure --execute
+sleep 1
+[[ ! -e "$WORKTREE/late.txt" ]] || fail 'surviving Cursor descendant wrote after audit'
+[[ -e "$RESULT_DIR/cursor-background.txt" ]] \
+  || fail 'safe result was not published after descendants were quiesced'
+expect_output_contains 'descendant cleanup is reported on the accepted result' \
+  'descendant_processes_terminated=true'
+ok 'surviving Cursor descendant cannot mutate after audit'
+
+set_mode cursor-hardlink
+expect_failure 'post-run hard link is rejected even inside an allowed directory' \
+  launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write allowed/ --allow-command 'swift test --filter Smoke' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-hardlink.txt" \
+  --ack-external-disclosure --execute
+[[ ! -e "$RESULT_DIR/cursor-hardlink.txt" ]] \
+  || fail 'result containing a post-run hard link was published'
+rm -f "$WORKTREE/allowed/link.txt"
+rmdir "$WORKTREE/allowed"
+
+set_mode cursor-credential
+expect_failure 'post-run credential sentinel is rejected inside an allowed directory' \
+  launcher run cheap-ui-simulator \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --allow-write allowed/ --allow-command 'swift test --filter Smoke' \
+  --model composer-2.5 --output "$RESULT_DIR/cursor-credential.txt" \
+  --ack-external-disclosure --execute
+[[ ! -e "$RESULT_DIR/cursor-credential.txt" ]] \
+  || fail 'result containing a post-run credential sentinel was published'
+rm -f "$WORKTREE/allowed/.env"
+rmdir "$WORKTREE/allowed"
+
+set_mode codex-fail
+expect_failure 'provider failure is reported without raw child diagnostics' launcher run cheap-readonly \
+  --workspace "$WORKTREE" --base "$BASE" --task "$TASK" \
+  --output "$RESULT_DIR/provider-fail.txt" --json \
+  --ack-external-disclosure --execute
+expect_output_excludes 'provider failure hides fake secret' 'FAKE_SUPER_SECRET'
+expect_output_excludes 'provider failure hides private absolute path' '/private/example/credential'
+expect_output_excludes 'provider failure hides synthetic test root' "$TEST_ROOT"
+
+git -C "$WORKTREE" status --porcelain=v1 | grep -q . \
+  && fail 'test left the accepted worktree dirty'
+ok 'synthetic worktree is clean after test cleanup'
+
+printf '1..%d\n' "$passed"

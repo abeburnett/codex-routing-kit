@@ -1,0 +1,26 @@
+name: Provider evidence update
+description: Propose dated primary-source or synthetic-canary evidence.
+title: "[evidence]: "
+labels: [documentation]
+body:
+  - type: input
+    id: date
+    attributes:
+      label: Verification date
+      placeholder: YYYY-MM-DD
+    validations:
+      required: true
+  - type: textarea
+    id: sources
+    attributes:
+      label: Primary sources
+      description: Direct first-party links and the claims each supports.
+    validations:
+      required: true
+  - type: textarea
+    id: observation
+    attributes:
+      label: Sanitized observation
+      description: Versions, synthetic method, result, uncertainty, and no private data.
+    validations:
+      required: true

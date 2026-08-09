@@ -1,0 +1,35 @@
+name: Bug report
+description: Report a reproducible toolkit defect without private data.
+title: "[bug]: "
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: Do not include credentials, account data, private configuration, or proprietary source.
+  - type: input
+    id: versions
+    attributes:
+      label: Versions
+      description: macOS, Codex CLI, OpenCodex, and optional Cursor versions.
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Synthetic reproduction
+      description: Minimal credential-free steps and fixture.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected and actual behavior
+    validations:
+      required: true
+  - type: checkboxes
+    id: safety
+    attributes:
+      label: Safety check
+      options:
+        - label: I removed credentials, account data, private paths, and proprietary source.
+          required: true
