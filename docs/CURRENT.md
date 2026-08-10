@@ -1,12 +1,12 @@
 # Current status
 
-Verified base: local v0.1 release candidate, 2026-08-09
+Verified base: published `v0.1.0`, 2026-08-09
 
 ## Phase
 
-Implementation, offline certification, three live route canaries, fresh-context skill
-tests, independent review, and sanitized public history are complete. GitHub
-publication and release remain.
+`v0.1.0` is public at
+[`abeburnett/codex-routing-kit`](https://github.com/abeburnett/codex-routing-kit),
+with its annotated tag and GitHub release verified against the certified commit.
 
 ## Settled decisions
 
@@ -21,8 +21,10 @@ publication and release remain.
 
 ## Open work
 
-- Reauthenticate GitHub CLI for `abeburnett`.
-- Create the public repository, push `main`, tag, and release `v0.1.0`.
+- Run a full real-`codex exec` Requesty/OpenRouter launcher canary when a safe,
+  already-configured test home is available without copying native login state.
+- Re-run the doctor, offline suite, and opt-in canaries after Codex, OpenCodex, or
+  Cursor upgrades.
 
 ## Prohibited publication material
 
