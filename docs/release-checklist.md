@@ -16,6 +16,6 @@
 - [x] Independent native two-axis and Claude-family cross-review findings reconciled.
 - [x] Fresh public history uses intended maintainer identity and contains no staging
       commit metadata.
-- [ ] GitHub repository is public with issues, private vulnerability reporting, and
+- [x] GitHub repository is public with issues, private vulnerability reporting, and
       contribution settings confirmed.
-- [ ] `v0.1.0` tag and GitHub release published.
+- [x] `v0.1.0` tag and GitHub release published.
